@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""Read-only local AI agent status inspector combining agentsview API/DB,
+Antigravity CLI real-time summary state, and Linux /proc snapshots."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from collections import defaultdict
+from typing import Any
+
+DEFAULT_API_BASE = os.environ.get("AGENTSVIEW_API_URL", "http://127.0.0.1:8080")
+DEFAULT_DATA_DIR = os.environ.get("AGENTSVIEW_DATA_DIR", os.path.expanduser("~/.agentsview"))
+DEFAULT_AGY_DIR = os.environ.get("ANTIGRAVITY_CLI_DIR", os.path.expanduser("~/.gemini/antigravity-cli"))
+
+
+def http_get_json(url: str, timeout: float = 15.0) -> Any:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    if url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return json.load(resp)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def safe_read_text(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def collect_agentsview_state(
+    api_base: str,
+    data_dir: str,
+    tz: str,
+    focus_project: str = "",
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"api_base": api_base, "data_dir": data_dir}
+    try:
+        out["ping"] = http_get_json(f"{api_base}/api/ping", timeout=5.0)
+    except Exception as exc:
+        out["ping_error"] = str(exc)
+        return out
+
+    try:
+        out["sync_status"] = http_get_json(f"{api_base}/api/v1/sync/status", timeout=5.0)
+    except Exception as exc:
+        out["sync_status_error"] = str(exc)
+
+    today = dt.datetime.now().strftime("%Y-%m-%d")
+    week_ago = (dt.datetime.now() - dt.timedelta(days=7)).strftime("%Y-%m-%d")
+    tz_q = urllib.parse.quote(tz, safe="")
+    qs_common = f"timezone={tz_q}&include_one_shot=true&include_automated=true&automated_scope=all"
+
+    try:
+        out["activity_today"] = http_get_json(
+            f"{api_base}/api/v1/activity/report?date={today}&timezone={tz_q}",
+            timeout=20.0,
+        )
+    except Exception as exc:
+        out["activity_today_error"] = str(exc)
+
+    try:
+        out["signals_7d"] = http_get_json(
+            f"{api_base}/api/v1/analytics/signals?from={week_ago}&to={today}&{qs_common}",
+            timeout=15.0,
+        )
+    except Exception as exc:
+        out["signals_7d_error"] = str(exc)
+
+    if focus_project:
+        proj_q = urllib.parse.quote(focus_project, safe="")
+        try:
+            out["focus_project"] = focus_project
+            out["focus_project_signals_7d"] = http_get_json(
+                f"{api_base}/api/v1/analytics/signals?project={proj_q}&from={week_ago}&to={today}&{qs_common}",
+                timeout=15.0,
+            )
+        except Exception as exc:
+            out["focus_project_signals_7d_error"] = str(exc)
+
+    db_path = os.path.join(data_dir, "sessions.db")
+    if os.path.exists(db_path):
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            cur = conn.cursor()
+            out["db_size_mb"] = round(os.path.getsize(db_path) / (1024 * 1024), 1)
+            out["ghost_implicit_agy"] = cur.execute(
+                """
+                SELECT COUNT(*) FROM sessions
+                WHERE deleted_at IS NULL AND agent = 'antigravity-cli'
+                  AND id LIKE 'antigravity-cli:implicit-%' AND message_count = 0
+                """
+            ).fetchone()[0]
+            out["sessions_by_agent"] = [
+                {"agent": r[0], "total": r[1], "active_24h": r[2], "grade_df": r[3]}
+                for r in cur.execute(
+                    """
+                    SELECT agent,
+                           COUNT(*),
+                           SUM(CASE WHEN ended_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END),
+                           SUM(CASE WHEN health_grade IN ('D','F') THEN 1 ELSE 0 END)
+                    FROM sessions
+                    WHERE deleted_at IS NULL
+                      AND NOT (agent = 'antigravity-cli' AND id LIKE 'antigravity-cli:implicit-%' AND message_count = 0)
+                    GROUP BY agent
+                    ORDER BY COUNT(*) DESC
+                    """
+                )
+            ]
+            out["friction_summary"] = {
+                "findings": cur.execute("SELECT COUNT(*) FROM friction_findings").fetchone()[0],
+                "patterns": cur.execute("SELECT COUNT(*) FROM friction_patterns").fetchone()[0],
+                "frustration_sessions_30d": cur.execute(
+                    """
+                    SELECT COUNT(*) FROM session_frustration_markers f
+                    JOIN sessions s ON s.id = f.session_id
+                    WHERE s.deleted_at IS NULL AND f.count > 0
+                      AND s.ended_at >= datetime('now', '-30 days')
+                    """
+                ).fetchone()[0],
+                "skipped_files": cur.execute("SELECT COUNT(*) FROM skipped_files").fetchone()[0],
+            }
+            out["unpriced_tokens_30d"] = [
+                {
+                    "model": r[0],
+                    "reqs": r[1],
+                    "input_m": r[2],
+                    "cache_read_m": r[3],
+                    "output_m": r[4],
+                }
+                for r in cur.execute(
+                    """
+                    SELECT model, COUNT(*),
+                           ROUND(SUM(COALESCE(input_tokens,0))/1e6, 1),
+                           ROUND(SUM(COALESCE(cache_read_input_tokens,0))/1e6, 1),
+                           ROUND(SUM(COALESCE(output_tokens,0))/1e6, 1)
+                    FROM usage_events
+                    WHERE occurred_at >= datetime('now', '-30 days')
+                      AND COALESCE(cost_microdollars, 0) = 0
+                    GROUP BY model
+                    ORDER BY SUM(COALESCE(cache_read_input_tokens,0) + COALESCE(input_tokens,0)) DESC
+                    LIMIT 6
+                    """
+                )
+            ]
+            out["polling_and_bloat_7d"] = {
+                "codex_wait_sleep_calls": cur.execute(
+                    """
+                    SELECT COUNT(*) FROM tool_calls tc
+                    JOIN sessions s ON s.id = tc.session_id
+                    WHERE s.deleted_at IS NULL AND s.agent = 'codex'
+                      AND s.ended_at >= datetime('now', '-7 days')
+                      AND tc.tool_name IN ('wait', 'sleep', 'write_stdin')
+                    """
+                ).fetchone()[0],
+                "high_compaction_sessions": cur.execute(
+                    """
+                    SELECT COUNT(*) FROM sessions
+                    WHERE deleted_at IS NULL AND ended_at >= datetime('now', '-7 days')
+                      AND COALESCE(compaction_count, 0) >= 10
+                    """
+                ).fetchone()[0],
+            }
+            conn.close()
+        except Exception as exc:
+            out["db_error"] = str(exc)
+    return out
+
+
+def collect_agy_live_state(agy_dir: str) -> dict[str, Any]:
+    sum_db = os.path.join(agy_dir, "conversation_summaries.db")
+    if not os.path.exists(sum_db):
+        return {"available": False}
+    try:
+        conn = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=3.0)
+        cur = conn.cursor()
+        rows = cur.execute(
+            """
+            SELECT conversation_id, title, status, not_fully_idle, killed,
+                   step_count, last_modified_time
+            FROM conversation_summaries
+            WHERE not_fully_idle != 0
+               OR last_modified_time >= datetime('now', '-30 minutes')
+            ORDER BY last_modified_time DESC
+            LIMIT 20
+            """
+        ).fetchall()
+        conn.close()
+        return {
+            "available": True,
+            "not_fully_idle_count": sum(1 for r in rows if r[3]),
+            "recent_or_busy": [
+                {
+                    "id": r[0],
+                    "title": (r[1] or "")[:60],
+                    "status": r[2],
+                    "not_fully_idle": bool(r[3]),
+                    "killed": bool(r[4]),
+                    "steps": r[5],
+                    "last_modified_time": r[6],
+                }
+                for r in rows
+            ],
+        }
+    except Exception as exc:
+        return {"available": True, "error": str(exc)}
+
+
+def classify_proc(comm: str, args: str) -> str | None:
+    if "agentsview" in args and "serve" in args:
+        return "agentsview"
+    if "/agy.orig" in args:
+        return "antigravity-cli"
+    if "/claude " in args or comm == "claude":
+        return "claude"
+    if "/codex-code-mode-host" in args:
+        return "codex-code-mode-host"
+    if "@openai/codex" in args or args.endswith("/codex") or comm == "codex":
+        return "codex"
+    if "/opencode " in args or comm == "opencode":
+        return "opencode"
+    if "/.qoder-server/" in args or "Qoder" in args:
+        return "qoder"
+    if "hermes-agent" in args and "hermes" in args:
+        return "hermes"
+    if "opencodereview" in args or "/ocr viewer" in args:
+        return "opencodereview"
+    if ".cache/bazel" in args or comm.startswith("bazel("):
+        return "bazel-jvm-pool"
+    return None
+
+
+def collect_os_state() -> dict[str, Any]:
+    ps_out = subprocess.check_output(
+        ["ps", "-eo", "pid,ppid,pcpu,rss,etime,stat,comm,args"],
+        text=True,
+    ).splitlines()[1:]
+
+    uid = os.getuid()
+    max_watches = int(safe_read_text("/proc/sys/fs/inotify/max_user_watches") or "0")
+    watch_by_pid: dict[int, int] = {}
+    total_watches = 0
+    for proc_path in glob.glob("/proc/[0-9]*"):
+        try:
+            if os.stat(proc_path).st_uid != uid:
+                continue
+            pid = int(proc_path.rsplit("/", 1)[-1])
+            count = 0
+            for fd in os.listdir(f"{proc_path}/fdinfo"):
+                try:
+                    with open(f"{proc_path}/fdinfo/{fd}", "r", errors="replace") as fh:
+                        for line in fh:
+                            if line.startswith("inotify "):
+                                count += 1
+                except OSError:
+                    pass
+            if count > 0:
+                watch_by_pid[pid] = count
+                total_watches += count
+        except OSError:
+            continue
+
+    by_cat: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"count": 0, "cpu_pct": 0.0, "rss_mb": 0.0, "watches": 0, "pids": []}
+    )
+    orphans: list[dict[str, Any]] = []
+    inotify_hogs: list[dict[str, Any]] = []
+
+    for line in ps_out:
+        parts = line.split(None, 7)
+        if len(parts) < 8 or not parts[0].isdigit():
+            continue
+        pid, ppid = int(parts[0]), int(parts[1])
+        pcpu, rss_kb = float(parts[2]), int(parts[3])
+        etime, _stat, comm, args = parts[4], parts[5], parts[6], parts[7]
+        cwd = ""
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            pass
+
+        watches = watch_by_pid.get(pid, 0)
+        if watches >= 10000:
+            inotify_hogs.append({"pid": pid, "comm": comm, "watches": watches, "cwd": cwd})
+
+        if ppid == 1 and (
+            "(deleted)" in cwd
+            or ("http.server" in args and "0.0.0.0" in args)
+            or ".claude/shell-snapshots/" in args
+        ):
+            orphans.append({"pid": pid, "etime": etime, "comm": comm, "cwd": cwd, "cmd": args[:100]})
+
+        cat = classify_proc(comm, args)
+        if not cat:
+            continue
+        entry = by_cat[cat]
+        entry["count"] += 1
+        entry["cpu_pct"] = round(entry["cpu_pct"] + pcpu, 1)
+        entry["rss_mb"] = round(entry["rss_mb"] + rss_kb / 1024.0, 1)
+        entry["watches"] += watches
+        if len(entry["pids"]) < 20:
+            entry["pids"].append(
+                {"pid": pid, "cpu_pct": pcpu, "rss_mb": round(rss_kb / 1024.0, 1), "etime": etime, "cwd": cwd}
+            )
+
+    load_parts = safe_read_text("/proc/loadavg").split()[:3]
+    return {
+        "loadavg": load_parts,
+        "inotify": {
+            "user_watches": total_watches,
+            "max_user_watches": max_watches,
+            "utilization_pct": round(100.0 * total_watches / max_watches, 1) if max_watches else 0.0,
+            "hogs": sorted(inotify_hogs, key=lambda item: -item["watches"]),
+        },
+        "categories": dict(sorted(by_cat.items(), key=lambda kv: -kv[1]["rss_mb"])),
+        "orphan_warnings": orphans,
+    }
+
+
+def render_text(report: dict[str, Any]) -> None:
+    av = report["agentsview"]
+    os_st = report["os"]
+    agy = report["agy_live"]
+
+    ping = av.get("ping", {})
+    print(f"=== AgentsView Status ({report['generated_at']}) ===")
+    if ping:
+        print(
+            f"  Daemon: pid={ping.get('pid')} version={ping.get('version')} "
+            f"healthy={ping.get('healthy')} db={av.get('db_size_mb', '?')}MB"
+        )
+    else:
+        print(f"  Daemon: UNREACHABLE ({av.get('ping_error', 'unknown')})")
+
+    act = av.get("activity_today")
+    if isinstance(act, dict):
+        totals = act.get("totals") or {}
+        sessions = totals.get("sessions")
+        agent_min = totals.get("agent_minutes")
+        active_min = totals.get("active_minutes")
+        micro = (totals.get("cost") or {}).get("microdollars")
+        cost_str = f"${micro / 1_000_000:.2f}" if isinstance(micro, (int, float)) else "-"
+        peak_agents = (act.get("peak") or {}).get("agents")
+        agent_min_str = f"{agent_min:.1f}" if isinstance(agent_min, (int, float)) else "-"
+        active_min_str = f"{active_min:.1f}" if isinstance(active_min, (int, float)) else "-"
+        print(
+            f"  Today: sessions={sessions} agent_min={agent_min_str} "
+            f"active_min={active_min_str} peak_concurrency={peak_agents} cost={cost_str}"
+        )
+
+    sig = av.get("signals_7d")
+    if isinstance(sig, dict):
+        th = sig.get("tool_health", {})
+        ch = sig.get("context_health", {})
+        qh = (sig.get("quality_health") or {}).get("totals", {})
+        print(
+            f"  7d Health: avg_score={sig.get('avg_health_score')} "
+            f"grades={sig.get('grade_distribution')} "
+            f"tool_fail_rate={th.get('failure_rate')}% "
+            f"avg_compactions={ch.get('avg_compaction_count')} "
+            f"loops={qh.get('runaway_tool_loop_count')}"
+        )
+
+    fsig = av.get("focus_project_signals_7d")
+    if isinstance(fsig, dict):
+        pname = av.get("focus_project", "project")
+        print(
+            f"  7d {pname}: avg_score={fsig.get('avg_health_score')} "
+            f"grades={fsig.get('grade_distribution')} "
+            f"dup_prompts={((fsig.get('quality_health') or {}).get('totals') or {}).get('duplicate_prompt_count')}"
+        )
+
+    print("\n=== Archived Sessions by Agent (excluding 0-msg implicit ghosts) ===")
+    for row in av.get("sessions_by_agent", []):
+        print(
+            f"  {row['agent']:18s} total={row['total']:5d}  "
+            f"active_24h={row['active_24h']:3d}  grade_D/F={row['grade_df']:3d}"
+        )
+    if av.get("ghost_implicit_agy"):
+        print(f"  (filtered 0-msg antigravity-cli:implicit-* ghosts: {av['ghost_implicit_agy']})")
+
+    fr = av.get("friction_summary")
+    pb = av.get("polling_and_bloat_7d")
+    if isinstance(fr, dict) or isinstance(pb, dict):
+        print("\n=== Quality & Efficiency Watch ===")
+        if isinstance(fr, dict):
+            print(
+                f"  Friction: findings={fr.get('findings')} patterns={fr.get('patterns')}  "
+                f"frustration_30d={fr.get('frustration_sessions_30d')}  skipped_files={fr.get('skipped_files')}"
+            )
+        if isinstance(pb, dict):
+            print(
+                f"  7d Risk:  codex_wait/sleep/write_stdin={pb.get('codex_wait_sleep_calls')}  "
+                f"sessions_compactions>=10={pb.get('high_compaction_sessions')}"
+            )
+        for u in av.get("unpriced_tokens_30d", []):
+            print(
+                f"  Unpriced(30d): {u['model']:22s} reqs={u['reqs']:6d}  "
+                f"in={u['input_m']:6.1f}M  cache_read={u['cache_read_m']:7.1f}M  out={u['output_m']:5.1f}M"
+            )
+
+    print("\n=== Live OS Processes & Resources ===")
+    ino = os_st["inotify"]
+    print(
+        f"  LoadAvg: {' '.join(os_st['loadavg'])}  |  "
+        f"inotify: {ino['user_watches']}/{ino['max_user_watches']} ({ino['utilization_pct']}%)"
+    )
+    for cat, st in os_st["categories"].items():
+        print(
+            f"  {cat:22s} procs={st['count']:3d}  cpu={st['cpu_pct']:6.1f}%  "
+            f"rss={st['rss_mb']:8.1f}MB  watches={st['watches']}"
+        )
+
+    if ino["hogs"]:
+        print("\n=== inotify Watch Warnings (>=10k watches) ===")
+        for hog in ino["hogs"]:
+            print(f"  PID {hog['pid']} ({hog['comm']}): {hog['watches']} watches  cwd={hog['cwd']}")
+
+    if agy.get("available") and not agy.get("error"):
+        print(f"\n=== Antigravity CLI Live State (not_fully_idle={agy['not_fully_idle_count']}) ===")
+        for item in agy.get("recent_or_busy", [])[:8]:
+            flag = "BUSY" if item["not_fully_idle"] else "IDLE"
+            print(
+                f"  [{flag:4s}] {item['id'][:12]} steps={item['steps']:4d} "
+                f"status={item['status']:18s} {item['title']}"
+            )
+
+    if os_st["orphan_warnings"]:
+        print("\n=== Orphan / Stale Process Warnings ===")
+        for orphan in os_st["orphan_warnings"]:
+            print(
+                f"  PID {orphan['pid']} elapsed={orphan['etime']} comm={orphan['comm']} "
+                f"cwd={orphan['cwd']} cmd={orphan['cmd']}"
+            )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect local AI agent status via agentsview + /proc")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
+    parser.add_argument("--api", default=DEFAULT_API_BASE, help="AgentsView API base URL")
+    parser.add_argument("--data-dir", default=DEFAULT_DATA_DIR, help="AgentsView data directory")
+    parser.add_argument("--project", default="", help="Optional project name for 7d signal highlight")
+    parser.add_argument("--timezone", default="Asia/Shanghai", help="IANA timezone")
+    args = parser.parse_args()
+
+    report = {
+        "generated_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "agentsview": collect_agentsview_state(
+            args.api.rstrip("/"), args.data_dir, args.timezone, focus_project=args.project
+        ),
+        "agy_live": collect_agy_live_state(DEFAULT_AGY_DIR),
+        "os": collect_os_state(),
+    }
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        render_text(report)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
