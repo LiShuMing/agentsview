@@ -944,6 +944,31 @@ func TestParseCodexSession_FunctionCalls(t *testing.T) {
 		}})
 	})
 
+	t.Run("custom_tool_call_output infers errored for failed scripts and nonzero exit codes", func(t *testing.T) {
+		callScript := `{"timestamp":"2026-07-08T03:20:43.339Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_fail_script","name":"exec","input":"await tools.apply_patch('bad')"}}`
+		outScript := `{"timestamp":"2026-07-08T03:20:43.376Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_fail_script","output":[{"type":"input_text","text":"Script failed\nWall time 0.0 seconds\nOutput:\n"},{"type":"input_text","text":"Script error:\napply_patch verification failed"}]}}`
+		callPatch := `{"timestamp":"2026-07-08T03:20:44.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_fail_exit","name":"apply_patch","input":"*** Begin Patch\n*** End Patch"}}`
+		outPatch := `{"timestamp":"2026-07-08T03:20:44.100Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_fail_exit","output":"Exit code: 1\nWall time: 0 seconds\nOutput:\nFailed to find expected lines"}}`
+		content := testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON("fc-custom-tool-fail", "/tmp", "user", tsEarly),
+			testjsonl.CodexMsgJSON("user", "run", tsEarlyS1),
+			callScript,
+			outScript,
+			callPatch,
+			outPatch,
+		)
+
+		_, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+
+		require.Len(t, msgs, 3)
+		require.Len(t, msgs[1].ToolCalls, 1)
+		require.Len(t, msgs[1].ToolCalls[0].ResultEvents, 1)
+		assert.Equal(t, "errored", msgs[1].ToolCalls[0].ResultEvents[0].Status)
+		require.Len(t, msgs[2].ToolCalls, 1)
+		require.Len(t, msgs[2].ToolCalls[0].ResultEvents, 1)
+		assert.Equal(t, "errored", msgs[2].ToolCalls[0].ResultEvents[0].Status)
+	})
+
 	t.Run("unsupported response_item subtype is ignored", func(t *testing.T) {
 		unsupported := `{"timestamp":"2026-07-08T03:20:43.339Z","type":"response_item","payload":{"type":"custom_tool_callish","call_id":"call_abc","name":"apply_patch","input":"*** Begin Patch\n*** End Patch"}}`
 		content := testjsonl.JoinJSONL(

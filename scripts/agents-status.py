@@ -173,6 +173,72 @@ def collect_agentsview_state(
                     """
                 ).fetchone()[0],
             }
+            out["bloat_alerts_48h"] = [
+                {
+                    "id": r[0],
+                    "agent": r[1],
+                    "project": r[2] or "",
+                    "grade": r[3] or "-",
+                    "messages": r[4],
+                    "compactions": r[5],
+                    "peak_ctx_k": round((r[6] or 0) / 1000.0, 1),
+                    "ended_at": r[7],
+                }
+                for r in cur.execute(
+                    """
+                    SELECT id, agent, project, health_grade, message_count,
+                           COALESCE(compaction_count, 0), COALESCE(peak_context_tokens, 0),
+                           ended_at
+                    FROM sessions
+                    WHERE deleted_at IS NULL
+                      AND ended_at >= datetime('now', '-48 hours')
+                      AND (COALESCE(compaction_count, 0) >= 3 OR COALESCE(peak_context_tokens, 0) >= 400000)
+                    ORDER BY COALESCE(peak_context_tokens, 0) DESC, COALESCE(compaction_count, 0) DESC
+                    LIMIT 8
+                    """
+                )
+            ]
+            out["friction_24h_by_kind"] = dict(
+                cur.execute(
+                    """
+                    SELECT kind, COUNT(*) FROM friction_findings
+                    WHERE occurred_at >= datetime('now', '-24 hours')
+                    GROUP BY kind
+                    ORDER BY COUNT(*) DESC
+                    """
+                ).fetchall()
+            )
+            out["top_friction_patterns_7d"] = [
+                {
+                    "kind": r[0],
+                    "occurrences": r[1],
+                    "sessions": r[2],
+                    "last_seen": r[3],
+                    "title": (r[4] or "").replace("\n", " ")[:100],
+                }
+                for r in cur.execute(
+                    """
+                    SELECT kind, occurrence_count, session_count, last_seen_date, title
+                    FROM friction_patterns
+                    WHERE last_seen_date >= date('now', '-7 days')
+                    ORDER BY session_count DESC, occurrence_count DESC
+                    LIMIT 5
+                    """
+                )
+            ]
+            out["output_tokens_30d_by_agent"] = [
+                {"agent": r[0], "messages": r[1], "output_m": r[2]}
+                for r in cur.execute(
+                    """
+                    SELECT s.agent, COUNT(*), ROUND(SUM(COALESCE(m.output_tokens, 0))/1e6, 2)
+                    FROM messages m JOIN sessions s ON s.id = m.session_id
+                    WHERE s.deleted_at IS NULL AND s.started_at >= datetime('now', '-30 days')
+                      AND COALESCE(m.output_tokens, 0) > 0
+                    GROUP BY s.agent
+                    ORDER BY SUM(COALESCE(m.output_tokens, 0)) DESC
+                    """
+                )
+            ]
             conn.close()
         except Exception as exc:
             out["db_error"] = str(exc)
@@ -410,6 +476,27 @@ def render_text(report: dict[str, Any]) -> None:
                 f"  Unpriced(30d): {u['model']:22s} reqs={u['reqs']:6d}  "
                 f"in={u['input_m']:6.1f}M  cache_read={u['cache_read_m']:7.1f}M  out={u['output_m']:5.1f}M"
             )
+        out_by_ag = av.get("output_tokens_30d_by_agent") or []
+        if out_by_ag:
+            parts = ", ".join(f"{r['agent']}={r['output_m']}M" for r in out_by_ag)
+            print(f"  30d Output Tokens (all agents): {parts}")
+        f24 = av.get("friction_24h_by_kind") or {}
+        if f24:
+            parts = ", ".join(f"{k}={v}" for k, v in f24.items())
+            print(f"  24h Friction: {parts}")
+        for pat in av.get("top_friction_patterns_7d", [])[:4]:
+            print(
+                f"  7d Pattern [{pat['kind']}]: occ={pat['occurrences']} sess={pat['sessions']} | {pat['title']}"
+            )
+        bloat = av.get("bloat_alerts_48h") or []
+        if bloat:
+            print("\n=== Full-Context / High-Compaction Session Alerts (48h, >=3 compactions or >=400k ctx) ===")
+            for b in bloat:
+                print(
+                    f"  [{b['grade']}] {b['agent']:15s} {b['project']:22s} "
+                    f"msgs={b['messages']:4d} cmp={b['compactions']:2d} peak={b['peak_ctx_k']:5.1f}k "
+                    f"id={b['id'][:18]}"
+                )
 
     print("\n=== Live OS Processes & Resources ===")
     ino = os_st["inotify"]

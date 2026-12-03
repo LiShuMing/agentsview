@@ -1078,7 +1078,7 @@ func (b *codexSessionBuilder) handleFunctionCallOutput(ctx context.Context,
 				source = "custom_tool_call_output"
 				status = strings.Clone(payload.Get("status").Str)
 				if status == "" {
-					status = "completed"
+					status = codexCustomToolOutputStatus(output, raw)
 				}
 			}
 			b.appendToolResultEvent(ctx, callID, ParsedToolResultEvent{
@@ -1090,6 +1090,24 @@ func (b *codexSessionBuilder) handleFunctionCallOutput(ctx context.Context,
 			})
 		}
 	}
+}
+
+// codexCustomToolOutputStatus infers status for custom_tool_call_output items
+// that omit an explicit status field (such as Codex code-mode `exec` scripts
+// and `apply_patch` envelopes). Failing scripts start with "Script failed" and
+// non-zero direct tool envelopes start with "Exit code: <N>".
+func codexCustomToolOutputStatus(output gjson.Result, raw string) string {
+	text := strings.TrimSpace(codexOutputText(output, raw))
+	if text == "Script failed" || strings.HasPrefix(text, "Script failed\n") {
+		return "errored"
+	}
+	if rest, ok := strings.CutPrefix(text, "Exit code: "); ok {
+		line, _, _ := strings.Cut(rest, "\n")
+		if code, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && code != 0 {
+			return "errored"
+		}
+	}
+	return "completed"
 }
 
 // codexOutputText unwraps the {"output": ...} envelope of shell results and
