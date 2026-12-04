@@ -452,6 +452,12 @@ func (p *antigravityCLIProvider) parseSessionWithStatus(
 		usageEvents[i].SessionID = sess.ID
 	}
 	if len(messages) == 0 {
+		// Skip empty SQLite stubs with no steps, no trajectory, and no usage
+		// metadata so zero-message placeholder DBs do not pollute sessions.
+		if ext == ".db" && dbResult.rawStepCount == 0 && !hasTrajectory &&
+			!hasGenMetadata && len(usageEvents) == 0 {
+			return nil, nil, nil, status, nil
+		}
 		// Usage events still flow for message-less parses (e.g. an
 		// undecodable DB with gen_metadata) so daily usage analytics
 		// match the event-derived session totals stamped above.

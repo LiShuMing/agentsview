@@ -3402,6 +3402,27 @@ func TestAntigravityCLIGenMetadataWithoutUsageFlag(t *testing.T) {
 	}
 }
 
+func TestAntigravityCLISkipsEmptyStubDB(t *testing.T) {
+	root := t.TempDir()
+	id := "00000000-1111-2222-3333-eeeeeeeeeeee"
+	mustMkdir(t, filepath.Join(root, "conversations"))
+	dbPath := filepath.Join(root, "conversations", id+".db")
+
+	db, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	createAntigravityStepTables(t, db)
+	mustExec(t, db, `CREATE TABLE gen_metadata (idx integer, data blob, size integer, PRIMARY KEY (idx))`)
+	require.NoError(t, db.Close())
+
+	sess, msgs, usageEvents, _, err := parseAntigravityCLITestSessionWithStatus(
+		t, dbPath, "", "test-machine",
+	)
+	require.NoError(t, err)
+	assert.Nil(t, sess, "empty 0-step stub DB without gen_metadata should be skipped")
+	assert.Empty(t, msgs)
+	assert.Empty(t, usageEvents)
+}
+
 func TestAntigravityTokenUsageDynamicField(t *testing.T) {
 	root := t.TempDir()
 	id := "55555555-6666-7777-8888-999999999998"

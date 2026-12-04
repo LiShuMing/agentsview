@@ -103,6 +103,46 @@ func TestIsFailure_BashContent(t *testing.T) {
 				"  File \"x.py\"\nexit status 1",
 			true,
 		},
+		{
+			"antigravity exit 0 with traceback in stdout",
+			"Command exited with code 0.\n\nCommand output:\n" +
+				"Traceback (most recent call last):\n  File \"log.py\"\nPermission denied",
+			false,
+		},
+		{
+			"antigravity truncated output with exit 0 header",
+			"The tool's output was truncated due to being too long. You can find the full output in a file.\n\n" +
+				"Here is a preview:\nCreated At: 2026-12-04T14:25:39+08:00\nCompleted At: 2026-12-04T14:25:43+08:00\n" +
+				"Command exited with code 0.\n\nCommand output:\nbash: mvn: command not found",
+			false,
+		},
+		{
+			"antigravity background task launch",
+			"Tool is running as a background task with task id: abc/task-1\n" +
+				"Task Description: grep 'Permission denied' /var/log/app.log",
+			false,
+		},
+		{
+			"antigravity exit 1 with traceback still fails",
+			"Command exited with code 1.\n\nCommand output:\n" +
+				"Traceback (most recent call last):\n  File \"x.py\", line 1",
+			true,
+		},
+		{
+			"codex code-mode raw script failed",
+			"Script failed\nWall time 0.0 seconds\nOutput:\nSyntaxError: bad token",
+			true,
+		},
+		{
+			"codex code-mode json wrapped script failed",
+			`[{"type":"input_text","text":"Script failed\nWall time 0.0 seconds\nOutput:\nTypeError"}]`,
+			true,
+		},
+		{
+			"codex code-mode json wrapped script completed",
+			`[{"type":"input_text","text":"Script completed\nWall time 0.2 seconds\nOutput:\nok"}]`,
+			false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -89,6 +89,12 @@ func isContentFailure(category, content string) bool {
 }
 
 func isBashFailure(content string) bool {
+	if isSuccessfulBashEnvelope(content) {
+		return false
+	}
+	if isCodexScriptFailure(content) {
+		return true
+	}
 	if strings.Contains(content, "command not found") {
 		return true
 	}
@@ -111,6 +117,39 @@ func isBashFailure(content string) bool {
 		return hasErrorCompanion(content)
 	}
 	return false
+}
+
+// isSuccessfulBashEnvelope returns true when a harness-authored header
+// explicitly reports exit code 0 or an async background launch, so error-like
+// strings inside the command's stdout (e.g. log/grep output) are not mislabeled
+// as tool failures.
+func isSuccessfulBashEnvelope(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "Tool is running as a background task with task id:") {
+		return true
+	}
+	header := trimmed
+	if idx := strings.Index(header, "\nCommand output:"); idx >= 0 {
+		header = header[:idx]
+	} else if len(header) > 1024 {
+		header = header[:1024]
+	}
+	for line := range strings.SplitSeq(header, "\n") {
+		if strings.TrimSpace(line) == "Command exited with code 0." {
+			return true
+		}
+	}
+	return false
+}
+
+// isCodexScriptFailure detects Codex Code-Mode exec failures stored either as
+// plain text ("Script failed\n...") or wrapped in a JSON content-part array.
+func isCodexScriptFailure(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "Script failed\n") || trimmed == "Script failed" {
+		return true
+	}
+	return strings.HasPrefix(trimmed, `[{"type":"input_text","text":"Script failed\n`)
 }
 
 // hasJSStackTrace returns true when content has 3+ consecutive
