@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	frictionMaxRows  = 2000
-	frictionMaxBytes = 4 << 20
+	frictionMaxRows  = 16000
+	frictionMaxBytes = 32 << 20
 )
 
 // FrictionInputFits applies the friction review budget to loaded rows:

@@ -68,8 +68,16 @@ func ComputeToolHealth(calls []ToolCallRow) ToolHealthSignals {
 // by content heuristics.
 func IsFailure(c ToolCallRow) bool {
 	if c.EventStatus != "" {
-		return c.EventStatus == "errored" ||
-			c.EventStatus == "cancelled" || c.EventStatus == "error" || c.EventStatus == "denied"
+		if c.EventStatus == "errored" ||
+			c.EventStatus == "cancelled" || c.EventStatus == "error" || c.EventStatus == "denied" {
+			return true
+		}
+		// Historical Codex Code-Mode outputs stored EventStatus="completed" before
+		// the parser inferred status="errored" for "Script failed" envelopes.
+		if c.Category == "Bash" && c.EventStatus == "completed" && isCodexScriptFailure(c.ResultContent) {
+			return true
+		}
+		return false
 	}
 	if c.ContentFailureKnown || c.ContentFailure {
 		return c.ContentFailure

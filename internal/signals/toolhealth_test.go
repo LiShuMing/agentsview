@@ -153,6 +153,18 @@ func TestIsFailure_BashContent(t *testing.T) {
 			assert.Equal(t, tt.want, IsFailure(row))
 		})
 	}
+	t.Run("codex historical completed status with script failed still fails", func(t *testing.T) {
+		assert.True(t, IsFailure(ToolCallRow{
+			Category:      "Bash",
+			EventStatus:   "completed",
+			ResultContent: `[{"type":"input_text","text":"Script failed\nWall time 0.4 seconds\nOutput:\n"}]`,
+		}))
+		assert.False(t, IsFailure(ToolCallRow{
+			Category:      "Bash",
+			EventStatus:   "completed",
+			ResultContent: `[{"type":"input_text","text":"Script completed\nWall time 0.4 seconds\nOutput:\n"}]`,
+		}))
+	})
 }
 
 func TestIsFailure_EditWrite(t *testing.T) {

@@ -73,12 +73,16 @@ type SessionInput struct {
 }
 
 func (c RawToolCall) row() signals.ToolCallRow {
+	resultContent := c.ResultContent
+	if resultContent == "" && c.LastEventContent != "" {
+		resultContent = c.LastEventContent
+	}
 	return signals.ToolCallRow{
 		ToolName:            c.ToolName,
 		Category:            c.Category,
 		InputJSON:           c.InputJSON,
 		FilePath:            c.FilePath,
-		ResultContent:       c.ResultContent,
+		ResultContent:       resultContent,
 		MessageOrdinal:      c.MessageOrdinal,
 		CallIndex:           c.CallIndex,
 		EventStatus:         c.EventStatus,

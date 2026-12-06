@@ -147,7 +147,7 @@ func TestSummarizeToolResultEvents(t *testing.T) {
 }
 
 func oversizedTranscript(sessionID string) []db.Message {
-	messages := make([]db.Message, 2001)
+	messages := make([]db.Message, 16001)
 	for i := range messages {
 		messages[i] = db.Message{SessionID: sessionID, Ordinal: i, Role: "user", Content: "x"}
 	}
