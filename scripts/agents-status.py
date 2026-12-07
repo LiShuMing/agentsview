@@ -101,6 +101,14 @@ def extract_usage_pricing_summary(usage_summary: dict[str, Any] | None) -> dict[
     }
 
 
+_DAEMON_SUBCOMMANDS = frozenset({"app-server", "mcp-server", "serve", "proxy"})
+
+
+def is_daemon_args(args: str) -> bool:
+    tokens = args.split()
+    return any(tok in _DAEMON_SUBCOMMANDS for tok in tokens[1:])
+
+
 def detect_home_dir_agents(
     categories: dict[str, dict[str, Any]],
     home_dir: str | None = None,
@@ -111,6 +119,8 @@ def detect_home_dir_agents(
     for cat in ("codex", "claude", "antigravity-cli"):
         entry = categories.get(cat) or {}
         for proc in entry.get("pids") or []:
+            if proc.get("is_daemon"):
+                continue
             cwd = proc.get("cwd") or ""
             if cwd and os.path.normpath(cwd) == resolved_home:
                 flagged.append(
@@ -469,7 +479,14 @@ def collect_os_state() -> dict[str, Any]:
         entry["watches"] += watches
         if len(entry["pids"]) < 20:
             entry["pids"].append(
-                {"pid": pid, "cpu_pct": pcpu, "rss_mb": round(rss_kb / 1024.0, 1), "etime": etime, "cwd": cwd}
+                {
+                    "pid": pid,
+                    "cpu_pct": pcpu,
+                    "rss_mb": round(rss_kb / 1024.0, 1),
+                    "etime": etime,
+                    "cwd": cwd,
+                    "is_daemon": is_daemon_args(args),
+                }
             )
 
     load_parts = safe_read_text("/proc/loadavg").split()[:3]

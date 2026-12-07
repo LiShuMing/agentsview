@@ -85,17 +85,21 @@ class TestAgentsStatus(unittest.TestCase):
         categories = {
             "codex": {
                 "pids": [
-                    {"pid": 200, "etime": "02:00", "cwd": "/home/tester"},
-                    {"pid": 201, "etime": "01:00", "cwd": "/home/tester/work/repo"},
+                    {"pid": 200, "etime": "02:00", "cwd": "/home/tester", "is_daemon": False},
+                    {"pid": 201, "etime": "01:00", "cwd": "/home/tester/work/repo", "is_daemon": False},
+                    {"pid": 202, "etime": "10:00", "cwd": "/home/tester", "is_daemon": True},
                 ]
             },
             "claude": {
-                "pids": [{"pid": 150, "etime": "05:00", "cwd": "/home/tester/"}]
+                "pids": [{"pid": 150, "etime": "05:00", "cwd": "/home/tester/", "is_daemon": False}]
             },
             "agentsview": {
-                "pids": [{"pid": 100, "etime": "10:00", "cwd": "/home/tester"}]
+                "pids": [{"pid": 100, "etime": "10:00", "cwd": "/home/tester", "is_daemon": True}]
             },
         }
+
+        self.assertTrue(agents_status.is_daemon_args("codex app-server --listen unix://"))
+        self.assertFalse(agents_status.is_daemon_args("codex --model gpt-6"))
 
         flagged = agents_status.detect_home_dir_agents(categories, home_dir="/home/tester")
         self.assertEqual(
