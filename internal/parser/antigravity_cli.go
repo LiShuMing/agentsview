@@ -487,6 +487,15 @@ func normalizeAntigravityCLIWorkspace(workspace string) string {
 func loadAntigravityCLIDBSteps(ctx context.Context,
 	path string,
 ) (antigravityStepLoadResult, error) {
+	// An uninitialized zero-byte .db without WAL frames has no SQLite schema
+	// yet (SQLite opens it as an empty DB and fails with "no such table: steps").
+	// Treat it as an empty step set so orphaned placeholder files are skipped
+	// cleanly instead of logging recurring sync errors; non-empty corrupt or
+	// schema-drifted DBs still open SQLite and fail closed below.
+	if info, statErr := os.Stat(path); statErr == nil &&
+		info.Size() == 0 && !sqliteWALHasFrames(path+"-wal") {
+		return antigravityStepLoadResult{}, nil
+	}
 	result, err := loadAntigravityCLIDBStepsWithOptions(
 		ctx, path, sqliteReadOptions{},
 	)

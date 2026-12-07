@@ -3423,6 +3423,55 @@ func TestAntigravityCLISkipsEmptyStubDB(t *testing.T) {
 	assert.Empty(t, usageEvents)
 }
 
+func TestAntigravityCLIZeroByteDB(t *testing.T) {
+	tests := []struct {
+		name        string
+		withSidecar bool
+		wantSess    bool
+		wantMsgs    int
+	}{
+		{
+			name:        "zero-byte placeholder without sidecar is skipped cleanly",
+			withSidecar: false,
+			wantSess:    false,
+			wantMsgs:    0,
+		},
+		{
+			name:        "zero-byte placeholder with sidecar parses sidecar",
+			withSidecar: true,
+			wantSess:    true,
+			wantMsgs:    2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			id := "00000000-1111-2222-3333-ffffffffffff"
+			mustMkdir(t, filepath.Join(root, "conversations"))
+			dbPath := filepath.Join(root, "conversations", id+".db")
+			mustWrite(t, dbPath, nil)
+			if tc.withSidecar {
+				writeAntigravityTestSidecar(t, root, id, 2)
+			}
+
+			sess, msgs, usageEvents, status, err := parseAntigravityCLITestSessionWithStatus(
+				t, dbPath, "", "test-machine",
+			)
+			require.NoError(t, err)
+			assert.False(t, status.NeedsRetry)
+			assert.Empty(t, usageEvents)
+			if tc.wantSess {
+				require.NotNil(t, sess)
+				assert.Len(t, msgs, tc.wantMsgs)
+			} else {
+				assert.Nil(t, sess)
+				assert.Empty(t, msgs)
+			}
+		})
+	}
+}
+
 func TestAntigravityTokenUsageDynamicField(t *testing.T) {
 	root := t.TempDir()
 	id := "55555555-6666-7777-8888-999999999998"
