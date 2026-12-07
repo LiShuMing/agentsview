@@ -40,6 +40,91 @@ def safe_read_text(path: str) -> str:
         return ""
 
 
+def extract_usage_pricing_summary(usage_summary: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract real catalog-resolved 30d costs and genuinely unmatched models
+    from `/api/v1/usage/summary`.
+
+    Raw `usage_events.cost_microdollars` only carries provider-reported cost;
+    models priced via the catalog/aliases have NULL there, so unpriced
+    detection must inspect `pricing.models[*].resolutions[*].matched_pattern`.
+    """
+    if not isinstance(usage_summary, dict):
+        return {}
+
+    totals = usage_summary.get("totals") or {}
+    total_micro = (totals.get("totalCost") or {}).get("microdollars")
+    total_cost_usd = round(total_micro / 1_000_000.0, 2) if isinstance(total_micro, (int, float)) else None
+
+    cost_by_agent = []
+    for row in usage_summary.get("agentTotals") or []:
+        micro = (row.get("cost") or {}).get("microdollars") or 0
+        cost_by_agent.append(
+            {
+                "agent": row.get("agent") or "unknown",
+                "cost_usd": round(micro / 1_000_000.0, 2),
+                "input_m": round((row.get("inputTokens") or 0) / 1e6, 1),
+                "cache_read_m": round((row.get("cacheReadTokens") or 0) / 1e6, 1),
+                "output_m": round((row.get("outputTokens") or 0) / 1e6, 1),
+            }
+        )
+    cost_by_agent.sort(key=lambda item: -item["cost_usd"])
+
+    model_totals_by_name: dict[str, dict[str, Any]] = {}
+    for row in usage_summary.get("modelTotals") or []:
+        name = row.get("model")
+        if name:
+            model_totals_by_name[name] = row
+
+    unpriced_models = []
+    pricing_models = (usage_summary.get("pricing") or {}).get("models") or {}
+    if isinstance(pricing_models, dict):
+        for model_name, info in sorted(pricing_models.items()):
+            resolutions = (info or {}).get("resolutions") or []
+            if any(res.get("matched_pattern") is None for res in resolutions):
+                mt = model_totals_by_name.get(model_name, {})
+                unpriced_models.append(
+                    {
+                        "model": model_name,
+                        "input_m": round((mt.get("inputTokens") or 0) / 1e6, 2),
+                        "cache_read_m": round((mt.get("cacheReadTokens") or 0) / 1e6, 2),
+                        "output_m": round((mt.get("outputTokens") or 0) / 1e6, 2),
+                    }
+                )
+    unpriced_models.sort(
+        key=lambda item: -(item["input_m"] + item["cache_read_m"] + item["output_m"])
+    )
+
+    return {
+        "total_cost_usd": total_cost_usd,
+        "cost_by_agent": cost_by_agent,
+        "unpriced_models": unpriced_models,
+    }
+
+
+def detect_home_dir_agents(
+    categories: dict[str, dict[str, Any]],
+    home_dir: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return interactive coding-agent processes launched directly in `$HOME`."""
+    resolved_home = os.path.normpath(home_dir or os.path.expanduser("~"))
+    flagged: list[dict[str, Any]] = []
+    for cat in ("codex", "claude", "antigravity-cli"):
+        entry = categories.get(cat) or {}
+        for proc in entry.get("pids") or []:
+            cwd = proc.get("cwd") or ""
+            if cwd and os.path.normpath(cwd) == resolved_home:
+                flagged.append(
+                    {
+                        "pid": proc["pid"],
+                        "agent": cat,
+                        "etime": proc.get("etime", ""),
+                        "cwd": cwd,
+                    }
+                )
+    flagged.sort(key=lambda item: item["pid"])
+    return flagged
+
+
 def collect_agentsview_state(
     api_base: str,
     data_dir: str,
@@ -47,48 +132,60 @@ def collect_agentsview_state(
     focus_project: str = "",
 ) -> dict[str, Any]:
     out: dict[str, Any] = {"api_base": api_base, "data_dir": data_dir}
+    daemon_up = False
     try:
         out["ping"] = http_get_json(f"{api_base}/api/ping", timeout=5.0)
+        daemon_up = True
     except Exception as exc:
         out["ping_error"] = str(exc)
-        return out
 
-    try:
-        out["sync_status"] = http_get_json(f"{api_base}/api/v1/sync/status", timeout=5.0)
-    except Exception as exc:
-        out["sync_status_error"] = str(exc)
-
-    today = dt.datetime.now().strftime("%Y-%m-%d")
-    week_ago = (dt.datetime.now() - dt.timedelta(days=7)).strftime("%Y-%m-%d")
-    tz_q = urllib.parse.quote(tz, safe="")
-    qs_common = f"timezone={tz_q}&include_one_shot=true&include_automated=true&automated_scope=all"
-
-    try:
-        out["activity_today"] = http_get_json(
-            f"{api_base}/api/v1/activity/report?date={today}&timezone={tz_q}",
-            timeout=20.0,
-        )
-    except Exception as exc:
-        out["activity_today_error"] = str(exc)
-
-    try:
-        out["signals_7d"] = http_get_json(
-            f"{api_base}/api/v1/analytics/signals?from={week_ago}&to={today}&{qs_common}",
-            timeout=15.0,
-        )
-    except Exception as exc:
-        out["signals_7d_error"] = str(exc)
-
-    if focus_project:
-        proj_q = urllib.parse.quote(focus_project, safe="")
+    if daemon_up:
         try:
-            out["focus_project"] = focus_project
-            out["focus_project_signals_7d"] = http_get_json(
-                f"{api_base}/api/v1/analytics/signals?project={proj_q}&from={week_ago}&to={today}&{qs_common}",
+            out["sync_status"] = http_get_json(f"{api_base}/api/v1/sync/status", timeout=5.0)
+        except Exception as exc:
+            out["sync_status_error"] = str(exc)
+
+        today = dt.datetime.now().strftime("%Y-%m-%d")
+        week_ago = (dt.datetime.now() - dt.timedelta(days=7)).strftime("%Y-%m-%d")
+        month_ago = (dt.datetime.now() - dt.timedelta(days=30)).strftime("%Y-%m-%d")
+        tz_q = urllib.parse.quote(tz, safe="")
+        qs_common = f"timezone={tz_q}&include_one_shot=true&include_automated=true&automated_scope=all"
+
+        try:
+            out["activity_today"] = http_get_json(
+                f"{api_base}/api/v1/activity/report?date={today}&timezone={tz_q}",
+                timeout=20.0,
+            )
+        except Exception as exc:
+            out["activity_today_error"] = str(exc)
+
+        try:
+            out["signals_7d"] = http_get_json(
+                f"{api_base}/api/v1/analytics/signals?from={week_ago}&to={today}&{qs_common}",
                 timeout=15.0,
             )
         except Exception as exc:
-            out["focus_project_signals_7d_error"] = str(exc)
+            out["signals_7d_error"] = str(exc)
+
+        try:
+            usage_30d = http_get_json(
+                f"{api_base}/api/v1/usage/summary?from={month_ago}&to={today}&timezone={tz_q}",
+                timeout=25.0,
+            )
+            out["usage_30d"] = extract_usage_pricing_summary(usage_30d)
+        except Exception as exc:
+            out["usage_30d_error"] = str(exc)
+
+        if focus_project:
+            proj_q = urllib.parse.quote(focus_project, safe="")
+            try:
+                out["focus_project"] = focus_project
+                out["focus_project_signals_7d"] = http_get_json(
+                    f"{api_base}/api/v1/analytics/signals?project={proj_q}&from={week_ago}&to={today}&{qs_common}",
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                out["focus_project_signals_7d_error"] = str(exc)
 
     db_path = os.path.join(data_dir, "sessions.db")
     if os.path.exists(db_path):
@@ -132,29 +229,18 @@ def collect_agentsview_state(
                 ).fetchone()[0],
                 "skipped_files": cur.execute("SELECT COUNT(*) FROM skipped_files").fetchone()[0],
             }
-            out["unpriced_tokens_30d"] = [
-                {
-                    "model": r[0],
-                    "reqs": r[1],
-                    "input_m": r[2],
-                    "cache_read_m": r[3],
-                    "output_m": r[4],
-                }
-                for r in cur.execute(
-                    """
-                    SELECT model, COUNT(*),
-                           ROUND(SUM(COALESCE(input_tokens,0))/1e6, 1),
-                           ROUND(SUM(COALESCE(cache_read_input_tokens,0))/1e6, 1),
-                           ROUND(SUM(COALESCE(output_tokens,0))/1e6, 1)
-                    FROM usage_events
-                    WHERE occurred_at >= datetime('now', '-30 days')
-                      AND COALESCE(cost_microdollars, 0) = 0
-                    GROUP BY model
-                    ORDER BY SUM(COALESCE(cache_read_input_tokens,0) + COALESCE(input_tokens,0)) DESC
-                    LIMIT 6
-                    """
-                )
-            ]
+            giant_row = cur.execute(
+                """
+                SELECT COUNT(*),
+                       ROUND(COALESCE(SUM(tc.result_content_length), 0) / 1048576.0, 2),
+                       ROUND(COALESCE(MAX(tc.result_content_length), 0) / 1024.0, 1)
+                FROM tool_calls tc
+                JOIN sessions s ON s.id = tc.session_id
+                WHERE s.deleted_at IS NULL
+                  AND s.ended_at >= datetime('now', '-7 days')
+                  AND COALESCE(tc.result_content_length, 0) >= 102400
+                """
+            ).fetchone()
             out["polling_and_bloat_7d"] = {
                 "codex_wait_sleep_calls": cur.execute(
                     """
@@ -172,6 +258,11 @@ def collect_agentsview_state(
                       AND COALESCE(compaction_count, 0) >= 10
                     """
                 ).fetchone()[0],
+                "giant_tool_outputs_100k": {
+                    "calls": giant_row[0] if giant_row else 0,
+                    "total_mb": giant_row[1] if giant_row else 0.0,
+                    "max_kb": giant_row[2] if giant_row else 0.0,
+                },
             }
             out["bloat_alerts_48h"] = [
                 {
@@ -382,6 +473,7 @@ def collect_os_state() -> dict[str, Any]:
             )
 
     load_parts = safe_read_text("/proc/loadavg").split()[:3]
+    categories = dict(sorted(by_cat.items(), key=lambda kv: -kv[1]["rss_mb"]))
     return {
         "loadavg": load_parts,
         "inotify": {
@@ -390,7 +482,8 @@ def collect_os_state() -> dict[str, Any]:
             "utilization_pct": round(100.0 * total_watches / max_watches, 1) if max_watches else 0.0,
             "hogs": sorted(inotify_hogs, key=lambda item: -item["watches"]),
         },
-        "categories": dict(sorted(by_cat.items(), key=lambda kv: -kv[1]["rss_mb"])),
+        "categories": categories,
+        "home_dir_agents": detect_home_dir_agents(categories),
         "orphan_warnings": orphans,
     }
 
@@ -467,15 +560,36 @@ def render_text(report: dict[str, Any]) -> None:
                 f"frustration_30d={fr.get('frustration_sessions_30d')}  skipped_files={fr.get('skipped_files')}"
             )
         if isinstance(pb, dict):
+            giant = pb.get("giant_tool_outputs_100k") or {}
+            giant_str = ""
+            if giant.get("calls"):
+                giant_str = (
+                    f"  giant_outputs>=100KB={giant['calls']} "
+                    f"({giant['total_mb']}MB, max={giant['max_kb']}KB)"
+                )
             print(
                 f"  7d Risk:  codex_wait/sleep/write_stdin={pb.get('codex_wait_sleep_calls')}  "
-                f"sessions_compactions>=10={pb.get('high_compaction_sessions')}"
+                f"sessions_compactions>=10={pb.get('high_compaction_sessions')}{giant_str}"
             )
-        for u in av.get("unpriced_tokens_30d", []):
-            print(
-                f"  Unpriced(30d): {u['model']:22s} reqs={u['reqs']:6d}  "
-                f"in={u['input_m']:6.1f}M  cache_read={u['cache_read_m']:7.1f}M  out={u['output_m']:5.1f}M"
-            )
+        u30 = av.get("usage_30d") or {}
+        if u30:
+            tot_cost = u30.get("total_cost_usd")
+            by_agent = u30.get("cost_by_agent") or []
+            if by_agent:
+                cost_parts = ", ".join(
+                    f"{r['agent']}=${r['cost_usd']:.2f}" for r in by_agent[:6]
+                )
+                tot_prefix = f"${tot_cost:.2f}" if isinstance(tot_cost, (int, float)) else "-"
+                print(f"  30d Cost ({tot_prefix}): {cost_parts}")
+            unpriced = u30.get("unpriced_models") or []
+            if unpriced:
+                for u in unpriced[:6]:
+                    print(
+                        f"  Unpriced(30d): {u['model']:26s} "
+                        f"in={u['input_m']:6.2f}M  cache_read={u['cache_read_m']:7.2f}M  out={u['output_m']:5.2f}M"
+                    )
+            else:
+                print("  Pricing(30d): 100% matched (0 unpriced models)")
         out_by_ag = av.get("output_tokens_30d_by_agent") or []
         if out_by_ag:
             parts = ", ".join(f"{r['agent']}={r['output_m']}M" for r in out_by_ag)
@@ -514,6 +628,14 @@ def render_text(report: dict[str, Any]) -> None:
         print("\n=== inotify Watch Warnings (>=10k watches) ===")
         for hog in ino["hogs"]:
             print(f"  PID {hog['pid']} ({hog['comm']}): {hog['watches']} watches  cwd={hog['cwd']}")
+
+    if os_st.get("home_dir_agents"):
+        print("\n=== Home-Directory Launch Warnings (cwd=$HOME) ===")
+        for item in os_st["home_dir_agents"]:
+            print(
+                f"  PID {item['pid']} ({item['agent']}) elapsed={item['etime']} cwd={item['cwd']} "
+                "(cd into a repo or worktree before launching)"
+            )
 
     if agy.get("available") and not agy.get("error"):
         print(f"\n=== Antigravity CLI Live State (not_fully_idle={agy['not_fully_idle_count']}) ===")
