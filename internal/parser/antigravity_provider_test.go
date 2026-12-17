@@ -1852,3 +1852,127 @@ func TestAntigravityBrainTranscriptTransfersNormalizedModelAndReasoningEffort(t 
 	assert.Equal(t, "gemini-4-neon", usageEvents[0].Model)
 	assert.Equal(t, "gemini-4-neon", usageEvents[1].Model)
 }
+
+func TestAntigravityCLIProviderMultiFileStatHashIsolationAndInvalidation(t *testing.T) {
+	root := t.TempDir()
+	idA := "aaaaaaaa-1111-4222-8333-444444444444"
+	idB := "bbbbbbbb-1111-4222-8333-444444444444"
+	writeAntigravityCLIProviderFixture(t, root, idA)
+	dbPathA := filepath.Join(root, "conversations", idA+".db")
+	dbPathB := filepath.Join(root, "conversations", idB+".db")
+	createAntigravityTestDB(t, dbPathB)
+
+	provider, ok := NewProvider(AgentAntigravityCLI, ProviderConfig{
+		Roots:   []string{root},
+		Machine: "devbox",
+	})
+	require.True(t, ok)
+	require.Equal(t, CapabilitySupported, provider.Capabilities().Source.MultiFileStatHash)
+	hasher, ok := provider.(MultiFileStatHasher)
+	require.True(t, ok)
+
+	digestA0 := hasher.ComputeMultiFileStatHash(dbPathA)
+	digestB0 := hasher.ComputeMultiFileStatHash(dbPathB)
+	require.NotZero(t, digestA0)
+	require.NotZero(t, digestB0)
+
+	// Appending a tagged history row for idB must invalidate idB only, not idA.
+	historyPath := filepath.Join(root, "history.jsonl")
+	rawHist, err := os.ReadFile(historyPath)
+	require.NoError(t, err)
+	withB := string(rawHist) + "\n" +
+		`{"display":"prompt for B","timestamp":1779000100000,"workspace":"/workspace/proj-b","conversationId":"` + idB + `"}` + "\n"
+	mustWrite(t, historyPath, []byte(withB))
+	assert.Equal(t, digestA0, hasher.ComputeMultiFileStatHash(dbPathA),
+		"unrelated tagged history row must not invalidate idA stat digest")
+	digestB1 := hasher.ComputeMultiFileStatHash(dbPathB)
+	assert.NotEqual(t, digestB0, digestB1,
+		"tagged history row for idB must invalidate idB stat digest")
+
+	// Updating cache/last_conversations.json for idB must not invalidate idA.
+	cachePath := filepath.Join(root, "cache", "last_conversations.json")
+	mustMkdir(t, filepath.Dir(cachePath))
+	mustWrite(t, cachePath, []byte(`{"/workspace/cache-b":"`+idB+`"}`))
+	assert.Equal(t, digestA0, hasher.ComputeMultiFileStatHash(dbPathA),
+		"last_conversations entry for idB must not invalidate idA stat digest")
+	digestB2 := hasher.ComputeMultiFileStatHash(dbPathB)
+	assert.NotEqual(t, digestB1, digestB2,
+		"last_conversations workspace change for idB must invalidate idB")
+
+	// A reader-created 0-byte .db-wal and .db-shm must not invalidate idA.
+	mustWrite(t, dbPathA+"-wal", nil)
+	mustWrite(t, dbPathA+"-shm", []byte("reader-shm"))
+	assert.Equal(t, digestA0, hasher.ComputeMultiFileStatHash(dbPathA),
+		"frame-less -wal and -shm must not invalidate stat digest")
+
+	// A frame-bearing .db-wal (>32 bytes) MUST invalidate idA.
+	mustWrite(t, dbPathA+"-wal", []byte(walWithFramesFixture))
+	digestA1 := hasher.ComputeMultiFileStatHash(dbPathA)
+	assert.NotEqual(t, digestA0, digestA1,
+		"frame-bearing -wal must invalidate stat digest")
+
+	// Adding an untagged history row affects fallback matching for all sessions.
+	mustWrite(t, historyPath, []byte(withB+
+		`{"display":"untagged prompt","timestamp":1779000200000,"workspace":"/workspace/fallback"}`+"\n"))
+	digestA2 := hasher.ComputeMultiFileStatHash(dbPathA)
+	assert.NotEqual(t, digestA1, digestA2,
+		"untagged history row must invalidate idA stat digest")
+
+	// Editing brain/<id>/task.md MUST invalidate idA only.
+	digestB3 := hasher.ComputeMultiFileStatHash(dbPathB)
+	mustWrite(t, filepath.Join(root, "brain", idA, "task.md"), []byte("# Updated task"))
+	digestA3 := hasher.ComputeMultiFileStatHash(dbPathA)
+	assert.NotEqual(t, digestA2, digestA3)
+	assert.Equal(t, digestB3, hasher.ComputeMultiFileStatHash(dbPathB))
+
+	// Unreadable/oversized history.jsonl must fail open (return 0 sentinel).
+	mustWrite(t, historyPath, []byte(strings.Repeat("x", 4*1024*1024+1)))
+	assert.Zero(t, hasher.ComputeMultiFileStatHash(dbPathA),
+		"scanner error on history.jsonl must return unverified sentinel 0")
+}
+
+func TestAntigravityProvidersChangedPathRelevanceDropsFramelessWAL(t *testing.T) {
+	for name, tc := range antigravitySQLiteProviderCases() {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+			convDir := filepath.Join(root, "conversations")
+			tc.fixture(t, root, id)
+
+			provider, ok := NewProvider(tc.agent, ProviderConfig{Roots: []string{root}})
+			require.True(t, ok)
+
+			check := func(path, watchRoot string) ChangedPathRelevance {
+				got, err := ResolveChangedPathRelevance(t.Context(), provider, ChangedPathRequest{
+					Path: path, WatchRoot: watchRoot, EventKind: "write",
+				})
+				require.NoError(t, err)
+				return got
+			}
+
+			convWAL := filepath.Join(convDir, id+".db-wal")
+			summaryWAL := filepath.Join(root, AntigravitySummariesDBName+"-wal")
+
+			// Missing WAL stays fail-open (unclassified).
+			assert.Equal(t, ChangedPathUnclassified, check(convWAL, convDir))
+			assert.Equal(t, ChangedPathUnclassified, check(summaryWAL, root))
+
+			// 0-byte and 32-byte header-only WALs carry no transaction frames.
+			mustWrite(t, convWAL, nil)
+			mustWrite(t, summaryWAL, nil)
+			assert.Equal(t, ChangedPathNonData, check(convWAL, convDir))
+			assert.Equal(t, ChangedPathNonData, check(summaryWAL, root))
+
+			mustWrite(t, convWAL, make([]byte, 32))
+			mustWrite(t, summaryWAL, make([]byte, 32))
+			assert.Equal(t, ChangedPathNonData, check(convWAL, convDir))
+			assert.Equal(t, ChangedPathNonData, check(summaryWAL, root))
+
+			// Frame-bearing WAL (>32 bytes) remains routable.
+			mustWrite(t, convWAL, []byte(walWithFramesFixture))
+			mustWrite(t, summaryWAL, []byte(walWithFramesFixture))
+			assert.Equal(t, ChangedPathUnclassified, check(convWAL, convDir))
+			assert.Equal(t, ChangedPathUnclassified, check(summaryWAL, root))
+		})
+	}
+}

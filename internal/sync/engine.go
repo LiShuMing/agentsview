@@ -1248,11 +1248,21 @@ func (e *Engine) recordProviderStatHash(
 	ctx context.Context,
 	hash pendingProviderStatHash,
 ) {
-	if hash.digest == 0 && hash.metaDigest == 0 {
-		return
-	}
 	if _, ok := e.sources().providerStatHashers[hash.agent]; !ok {
 		return
+	}
+	if hash.digest == 0 {
+		// A committed write whose stat digest was unverified (for example,
+		// while a companion store like conversation_summaries.db was
+		// unreadable) must remove any previously persisted digest; otherwise
+		// restoring the prior file state would match the stale digest and
+		// skip the recovery parse.
+		if e.providerStatDigestEligible(hash.agent) {
+			e.clearProviderSourceFreshness(ctx, &hash)
+		}
+		if hash.metaDigest == 0 {
+			return
+		}
 	}
 	if !e.providerStatHashMetadataVerified(hash) {
 		return
@@ -2591,6 +2601,19 @@ func providerChangedPathForceParse(
 		if eventKind != "remove" &&
 			agent == parser.AgentGemini &&
 			parser.IsGeminiProjectMetadataFile(eventPath) {
+			return false
+		}
+		// Antigravity CLI history.jsonl and cache/last_conversations.json
+		// events fan out to every session under the root. Each session's
+		// stat digest and fingerprint hash cover only its own history rows
+		// and resolved workspace, so letting normal freshness gates decide
+		// bounds reparses and writes to the affected sessions instead of
+		// rewriting the whole archive on every prompt. Remove events keep
+		// the force so deletion still re-emits.
+		if eventKind != "remove" &&
+			agent == parser.AgentAntigravityCLI &&
+			(filepath.Base(eventPath) == "history.jsonl" ||
+				filepath.Base(eventPath) == "last_conversations.json") {
 			return false
 		}
 		// A Hermes/Augure Desktop state.db event's orphan-transcript
@@ -9940,7 +9963,9 @@ func (e *Engine) providerSourceUnchangedInDB(
 		return false
 	}
 	statsMatch := storedSize == fingerprint.Size && storedMtime == fingerprint.MTimeNS
-	if !statsMatch && (fingerprint.Hash == "" || !providerFingerprintHashEstablishesFreshness(agent)) {
+	// storedMtime == 0 is the ResetAllMtimes sentinel that explicitly forces a
+	// reparse; hash freshness must not suppress it.
+	if !statsMatch && (storedMtime == 0 || fingerprint.Hash == "" || !providerFingerprintHashEstablishesFreshness(agent)) {
 		return false
 	}
 	var storedHash string
@@ -10033,7 +10058,7 @@ func providerSourceMetadataFresh(stored db.VirtualContainerMemberFreshness) bool
 
 func providerFingerprintMatchesStored(agent parser.AgentType, fingerprint parser.SourceFingerprint, size, mtime int64, hash string, required bool) bool {
 	if size != fingerprint.Size || mtime != fingerprint.MTimeNS {
-		return fingerprint.Hash != "" && providerFingerprintHashEstablishesFreshness(agent) && hash == fingerprint.Hash
+		return mtime != 0 && fingerprint.Hash != "" && providerFingerprintHashEstablishesFreshness(agent) && hash == fingerprint.Hash
 	}
 	return fingerprint.Hash == "" || !required || hash == fingerprint.Hash
 }
@@ -10082,15 +10107,18 @@ func (e *Engine) providerFingerprintHashMatchesDB(ctx context.Context,
 
 // providerFingerprintHashEstablishesFreshness reports whether a matching
 // stored fingerprint hash alone proves a source unchanged when its stored
-// size/mtime no longer match. Hermes state members inherit their shared
-// container's stat (state.db size and mtime), so any single-member change
-// invalidates every member's stat identity; the per-member hash covers the
-// member's full parse input (session row, messages, selected transcript), so
-// a matching stored hash bounds re-parse and rewrite work to the changed
-// members instead of the whole archive. Providers whose fingerprint stat is
-// per-source stay stat-gated: a stat mismatch there means real change.
+// size/mtime no longer match. Hermes and Augure Desktop state members inherit
+// their shared container's stat (state.db size and mtime), and Antigravity CLI
+// sessions inherit shared history.jsonl and cache/last_conversations.json stats
+// via AntigravityCLIFileInfo, so any single-member change invalidates every
+// member's stat identity; the per-member hash covers the member's full parse
+// input, so a matching stored hash bounds re-parse and rewrite work to the
+// changed members instead of the whole archive. Providers whose fingerprint
+// stat is per-source stay stat-gated: a stat mismatch there means real change.
 func providerFingerprintHashEstablishesFreshness(agent parser.AgentType) bool {
-	return agent == parser.AgentHermes || agent == parser.AgentAugureDesktop
+	return agent == parser.AgentHermes ||
+		agent == parser.AgentAugureDesktop ||
+		agent == parser.AgentAntigravityCLI
 }
 
 // shouldSkipByPath checks file size and mtime against what is
@@ -10359,7 +10387,11 @@ func (e *Engine) providerStatDigestEligible(agent parser.AgentType) bool {
 	if e.pathRewriter == nil {
 		return true
 	}
-	return agent != parser.AgentClaude && agent != parser.AgentEvener && agent != parser.AgentMusePersonal && !isCodexFormatAgent(agent)
+	return agent != parser.AgentClaude &&
+		agent != parser.AgentEvener &&
+		agent != parser.AgentMusePersonal &&
+		agent != parser.AgentAntigravityCLI &&
+		!isCodexFormatAgent(agent)
 }
 
 // providerFreshDigestSourceCurrentInDB reports whether the active stored

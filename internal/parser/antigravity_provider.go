@@ -75,7 +75,8 @@ func (p *antigravityProvider) ChangedPathRelevance(
 		}
 		rel, ok := relUnder(root, filepath.Clean(req.Path))
 		if ok && (antigravityConversationIndexPath(rel) ||
-			rel == AntigravitySummariesDBName+"-shm") {
+			rel == AntigravitySummariesDBName+"-shm" ||
+			antigravityNonDataWALPath(root, rel)) {
 			return ChangedPathNonData, nil
 		}
 	}
@@ -90,6 +91,24 @@ func antigravityConversationIndexPath(rel string) bool {
 	return filepath.Dir(rel) == "conversations" &&
 		strings.HasSuffix(name, ".db-shm") &&
 		IsValidSessionID(strings.TrimSuffix(name, ".db-shm"))
+}
+
+// antigravityNonDataWALPath reports whether rel names an on-disk conversation
+// or summary WAL file that carries no transaction frames (0..32 bytes).
+// Read-only SQLite opens create/touch zero-byte WAL files, which must not
+// schedule follow-up sync passes; missing WAL paths stay unclassified so
+// fail-open callers and WAL-removal paths still route normally.
+func antigravityNonDataWALPath(root, rel string) bool {
+	name := filepath.Base(rel)
+	isConvWAL := filepath.Dir(rel) == "conversations" &&
+		strings.HasSuffix(name, ".db-wal") &&
+		IsValidSessionID(strings.TrimSuffix(name, ".db-wal"))
+	isSummaryWAL := rel == AntigravitySummariesDBName+"-wal"
+	if !isConvWAL && !isSummaryWAL {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(root, rel))
+	return err == nil && !SQLiteWALInfoHasFrames(info)
 }
 
 func (p *antigravityProvider) FindSource(

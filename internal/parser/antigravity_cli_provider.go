@@ -10,7 +10,10 @@ import (
 	"strings"
 )
 
-var _ Provider = (*antigravityCLIProvider)(nil)
+var (
+	_ Provider            = (*antigravityCLIProvider)(nil)
+	_ MultiFileStatHasher = (*antigravityCLIProvider)(nil)
+)
 
 type antigravityCLIProviderFactory struct {
 	def AgentDef
@@ -82,7 +85,8 @@ func (p *antigravityCLIProvider) ChangedPathRelevance(
 		}
 		rel, ok := relUnder(sessionRoot, filepath.Clean(req.Path))
 		if ok && (antigravityConversationIndexPath(rel) ||
-			rel == AntigravitySummariesDBName+"-shm") {
+			rel == AntigravitySummariesDBName+"-shm" ||
+			antigravityNonDataWALPath(sessionRoot, rel)) {
 			return ChangedPathNonData, nil
 		}
 	}
@@ -102,6 +106,10 @@ func (p *antigravityCLIProvider) Fingerprint(
 	source SourceRef,
 ) (SourceFingerprint, error) {
 	return p.sources.Fingerprint(ctx, source)
+}
+
+func (p *antigravityCLIProvider) ComputeMultiFileStatHash(path string) uint64 {
+	return antigravityCLIMultiFileStatHash(path)
 }
 
 func (p *antigravityCLIProvider) Parse(
@@ -1020,6 +1028,7 @@ func antigravityCLIProviderCapabilities() Capabilities {
 	source.StreamingDiscovery = CapabilitySupported
 	source.ForceReplaceOnParse = CapabilitySupported
 	source.ChangedPathRelevance = CapabilitySupported
+	source.MultiFileStatHash = CapabilitySupported
 	return Capabilities{
 		Source: source,
 		Content: ContentCapabilities{

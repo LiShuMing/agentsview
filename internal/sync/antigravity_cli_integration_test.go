@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1255,4 +1256,113 @@ func TestSyncEngineAntigravityCLI_ToolOutputsPairWithCalls(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, sess)
 	assert.Equal(t, 1, sess.UserMessageCount)
+}
+
+// TestSyncEngineAntigravityCLI_HistoryChangeBoundsWorkToAffectedSession pins
+// that appending a tagged history.jsonl line for one conversation only reparses
+// and rewrites that conversation—both when provider_freshness stat digests are
+// warm and on a cold fallback where freshness is established via stored
+// fingerprint hash—and that a reader-created 0-byte .db-wal does not trigger
+// follow-up sync work.
+func TestSyncEngineAntigravityCLI_HistoryChangeBoundsWorkToAffectedSession(t *testing.T) {
+	t.Parallel()
+	env := setupSingleAgentTestEnv(t, parser.AgentAntigravityCLI)
+	convDir := filepath.Join(env.antigravityCLIDir, "conversations")
+	require.NoError(t, os.MkdirAll(convDir, 0o755))
+
+	const total = 8
+	uuids := make([]string, total)
+	dbPaths := make([]string, total)
+	var histBuf strings.Builder
+	for i := range total {
+		uuids[i] = fmt.Sprintf("10000000-0000-4000-8000-%012d", i+1)
+		dbPaths[i] = filepath.Join(convDir, uuids[i]+".db")
+		createAntigravityCLIDisplayStepDB(t, dbPaths[i], fmt.Sprintf("Prompt %d", i))
+		fmt.Fprintf(
+			&histBuf,
+			`{"conversationId":"%s","workspace":"/workspace/proj-%d","timestamp":177900000%d000,"display":"Prompt %d"}`+"\n",
+			uuids[i], i, i, i,
+		)
+	}
+	historyPath := filepath.Join(env.antigravityCLIDir, "history.jsonl")
+	require.NoError(t, os.WriteFile(historyPath, []byte(histBuf.String()), 0o600))
+
+	initial := env.engine.SyncAll(t.Context(), nil)
+	require.Equal(t, total, initial.Synced)
+	require.Zero(t, initial.Failed)
+
+	// Confirm provider_freshness digests were persisted for every conversation.
+	for i := range total {
+		_, hasDigest, err := env.db.GetProviderStatHash(t.Context(), parser.AgentAntigravityCLI, dbPaths[i])
+		require.NoError(t, err)
+		require.True(t, hasDigest, "expected stat digest for %s", dbPaths[i])
+	}
+
+	revBefore := make([]string, total)
+	for i := range total {
+		s, err := env.db.GetSessionFull(t.Context(), "antigravity-cli:"+uuids[i])
+		require.NoError(t, err)
+		require.NotNil(t, s)
+		if s.TranscriptRevision != nil {
+			revBefore[i] = *s.TranscriptRevision
+		}
+	}
+
+	// Warm pass: append a tagged history row for conversation 0 only.
+	histBuf.WriteString(fmt.Sprintf(
+		`{"conversationId":"%s","workspace":"/workspace/proj-0","timestamp":1779000100000,"display":"Follow-up 0"}`+"\n",
+		uuids[0],
+	))
+	require.NoError(t, os.WriteFile(historyPath, []byte(histBuf.String()), 0o600))
+
+	require.NoError(t, env.engine.SyncPathsContext(t.Context(), []string{historyPath}))
+	warmStats := env.engine.LastSyncStats()
+	assert.Zero(t, warmStats.Failed)
+	assert.Equal(t, 1, warmStats.Synced,
+		"warm history.jsonl update must only reparse the affected conversation")
+	assert.Equal(t, total-1, warmStats.Skipped)
+
+	for i := 1; i < total; i++ {
+		s, err := env.db.GetSessionFull(t.Context(), "antigravity-cli:"+uuids[i])
+		require.NoError(t, err)
+		gotRev := ""
+		if s.TranscriptRevision != nil {
+			gotRev = *s.TranscriptRevision
+		}
+		assert.Equal(t, revBefore[i], gotRev,
+			"untouched conversation %d must not be rewritten", i)
+	}
+
+	// Cold-start fallback: clear provider_freshness rows and append another
+	// tagged row for conversation 0. Stored fingerprint hashes must still keep
+	// untouched conversations skipped and repopulate their stat digests.
+	for i := range total {
+		require.NoError(t, env.db.DeleteProviderStatHash(t.Context(), parser.AgentAntigravityCLI, dbPaths[i]))
+	}
+	histBuf.WriteString(fmt.Sprintf(
+		`{"conversationId":"%s","workspace":"/workspace/proj-0","timestamp":1779000200000,"display":"Follow-up 0b"}`+"\n",
+		uuids[0],
+	))
+	require.NoError(t, os.WriteFile(historyPath, []byte(histBuf.String()), 0o600))
+
+	require.NoError(t, env.engine.SyncPathsContext(t.Context(), []string{historyPath}))
+	coldStats := env.engine.LastSyncStats()
+	assert.Zero(t, coldStats.Failed)
+	assert.Equal(t, 1, coldStats.Synced,
+		"cold history.jsonl update must establish freshness by hash for untouched conversations")
+	assert.Equal(t, total-1, coldStats.Skipped)
+	for i := 1; i < total; i++ {
+		_, hasDigest, err := env.db.GetProviderStatHash(t.Context(), parser.AgentAntigravityCLI, dbPaths[i])
+		require.NoError(t, err)
+		assert.True(t, hasDigest, "confirmed-unchanged skip must repopulate stat digest for %s", dbPaths[i])
+	}
+
+	// A reader-created 0-byte .db-wal event must be dropped as non-data with
+	// zero planned sync work and no fallback full sync.
+	zeroWAL := dbPaths[1] + "-wal"
+	require.NoError(t, os.WriteFile(zeroWAL, nil, 0o600))
+	plan, err := env.engine.PlanChangedPathsContext(t.Context(), []string{zeroWAL})
+	require.NoError(t, err)
+	assert.Empty(t, plan.Files)
+	assert.Empty(t, plan.FallbackProviders)
 }

@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -1382,6 +1388,343 @@ func addAntigravityFingerprintPart(
 		return err
 	}
 	return nil
+}
+
+type antigravityFileStatKey struct {
+	size  int64
+	mtime int64
+	ctime int64
+	inode uint64
+}
+
+func statAntigravityCacheKey(path string) (key antigravityFileStatKey, exists, verified bool, err error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return antigravityFileStatKey{}, false, true, nil
+	}
+	if err != nil {
+		return antigravityFileStatKey{}, false, false, err
+	}
+	if info.IsDir() {
+		return antigravityFileStatKey{}, true, false, fmt.Errorf("%s is a directory", path)
+	}
+	ctime, ok := codexIndexChangeTime(path, info)
+	if !ok {
+		return antigravityFileStatKey{}, true, false, nil
+	}
+	inode, _ := sourceFileIdentityForPath(path, info)
+	if inode == 0 {
+		return antigravityFileStatKey{}, true, false, nil
+	}
+	return antigravityFileStatKey{
+		size:  info.Size(),
+		mtime: info.ModTime().UnixNano(),
+		ctime: ctime,
+		inode: inode,
+	}, true, true, nil
+}
+
+type antigravityHistorySnapshot struct {
+	key           antigravityFileStatKey
+	readAt        time.Time
+	exists        bool
+	byID          map[string][32]byte
+	workspaceByID map[string]string
+	untagged      [32]byte
+	hasUntagged   bool
+}
+
+var antigravityHistoryCache = struct {
+	sync.Mutex
+	entries map[string]antigravityHistorySnapshot
+}{entries: make(map[string]antigravityHistorySnapshot)}
+
+func loadAntigravityHistorySnapshot(path string) (antigravityHistorySnapshot, bool, error) {
+	key, exists, verified, err := statAntigravityCacheKey(path)
+	if err != nil || !verified {
+		return antigravityHistorySnapshot{}, false, err
+	}
+	if !exists {
+		antigravityHistoryCache.Lock()
+		delete(antigravityHistoryCache.entries, path)
+		antigravityHistoryCache.Unlock()
+		return antigravityHistorySnapshot{exists: false}, true, nil
+	}
+
+	now := antigravitySummariesNow()
+	antigravityHistoryCache.Lock()
+	if prior, ok := antigravityHistoryCache.entries[path]; ok &&
+		prior.exists && prior.key == key &&
+		now.Sub(prior.readAt) < SQLiteContainerDigestVerifyInterval {
+		antigravityHistoryCache.Unlock()
+		return prior, true, nil
+	}
+	antigravityHistoryCache.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return antigravityHistorySnapshot{exists: false}, true, nil
+		}
+		return antigravityHistorySnapshot{}, false, err
+	}
+	defer f.Close()
+
+	hashers := make(map[string]hash.Hash)
+	workspaces := make(map[string]string)
+	untaggedHasher := sha256.New()
+	hasUntagged := false
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		cid := gjson.GetBytes(line, "conversationId").Str
+		if cid == "" {
+			hasUntagged = true
+			_, _ = fmt.Fprintf(untaggedHasher, "history-untagged\x00%d\x00", len(line))
+			_, _ = untaggedHasher.Write(line)
+			_, _ = untaggedHasher.Write([]byte{0})
+			continue
+		}
+		h := hashers[cid]
+		if h == nil {
+			h = sha256.New()
+			hashers[cid] = h
+		}
+		_, _ = fmt.Fprintf(h, "history\x00%d\x00", len(line))
+		_, _ = h.Write(line)
+		_, _ = h.Write([]byte{0})
+		if ws := gjson.GetBytes(line, "workspace").Str; ws != "" {
+			workspaces[cid] = ws
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return antigravityHistorySnapshot{}, false, err
+	}
+
+	byID := make(map[string][32]byte, len(hashers))
+	for cid, h := range hashers {
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		byID[cid] = sum
+	}
+	snap := antigravityHistorySnapshot{
+		key:           key,
+		readAt:        now,
+		exists:        true,
+		byID:          byID,
+		workspaceByID: workspaces,
+		hasUntagged:   hasUntagged,
+	}
+	if hasUntagged {
+		copy(snap.untagged[:], untaggedHasher.Sum(nil))
+	}
+
+	antigravityHistoryCache.Lock()
+	if _, ok := antigravityHistoryCache.entries[path]; !ok && len(antigravityHistoryCache.entries) >= 16 {
+		clear(antigravityHistoryCache.entries)
+	}
+	antigravityHistoryCache.entries[path] = snap
+	antigravityHistoryCache.Unlock()
+	return snap, true, nil
+}
+
+type antigravityLastConvSnapshot struct {
+	key    antigravityFileStatKey
+	readAt time.Time
+	exists bool
+	byID   map[string]string
+}
+
+var antigravityLastConvCache = struct {
+	sync.Mutex
+	entries map[string]antigravityLastConvSnapshot
+}{entries: make(map[string]antigravityLastConvSnapshot)}
+
+func loadAntigravityLastConversationsSnapshot(path string) (antigravityLastConvSnapshot, bool, error) {
+	key, exists, verified, err := statAntigravityCacheKey(path)
+	if err != nil || !verified {
+		return antigravityLastConvSnapshot{}, false, err
+	}
+	if !exists {
+		antigravityLastConvCache.Lock()
+		delete(antigravityLastConvCache.entries, path)
+		antigravityLastConvCache.Unlock()
+		return antigravityLastConvSnapshot{exists: false}, true, nil
+	}
+
+	now := antigravitySummariesNow()
+	antigravityLastConvCache.Lock()
+	if prior, ok := antigravityLastConvCache.entries[path]; ok &&
+		prior.exists && prior.key == key &&
+		now.Sub(prior.readAt) < SQLiteContainerDigestVerifyInterval {
+		antigravityLastConvCache.Unlock()
+		return prior, true, nil
+	}
+	antigravityLastConvCache.Unlock()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return antigravityLastConvSnapshot{exists: false}, true, nil
+		}
+		return antigravityLastConvSnapshot{}, false, err
+	}
+	byID := make(map[string]string)
+	root := gjson.ParseBytes(raw)
+	if root.IsObject() {
+		root.ForEach(func(workspace, conversationID gjson.Result) bool {
+			id := strings.TrimSpace(conversationID.String())
+			ws := strings.TrimSpace(workspace.String())
+			if id != "" && ws != "" {
+				if _, exists := byID[id]; !exists {
+					byID[id] = ws
+				}
+			}
+			return true
+		})
+	}
+	snap := antigravityLastConvSnapshot{
+		key:    key,
+		readAt: now,
+		exists: true,
+		byID:   byID,
+	}
+
+	antigravityLastConvCache.Lock()
+	if _, ok := antigravityLastConvCache.entries[path]; !ok && len(antigravityLastConvCache.entries) >= 16 {
+		clear(antigravityLastConvCache.entries)
+	}
+	antigravityLastConvCache.entries[path] = snap
+	antigravityLastConvCache.Unlock()
+	return snap, true, nil
+}
+
+// antigravityCLIMultiFileStatHash computes a per-conversation freshness digest
+// without reading the conversation's main .db/.pb bytes. Shared root files
+// (history.jsonl, cache/last_conversations.json, conversation_summaries.db)
+// are projected onto this conversation's own slice through bounded per-root
+// caches, so an unrelated conversation's turn does not invalidate other
+// sessions' stat digests. Returns 0 when any input cannot be safely verified.
+func antigravityCLIMultiFileStatHash(path string) uint64 {
+	clean := filepath.Clean(path)
+	root := filepath.Dir(filepath.Dir(clean))
+	rawID, ok := antigravityCLISessionIDForPath(root, clean)
+	if !ok {
+		return 0
+	}
+	id := strings.TrimPrefix(rawID, antigravityImplicitTag)
+
+	srcKey, srcExists, srcVerified, err := statAntigravityCacheKey(clean)
+	if err != nil || !srcExists || !srcVerified {
+		return 0
+	}
+
+	historySnap, historyVerified, err := loadAntigravityHistorySnapshot(
+		filepath.Join(root, "history.jsonl"),
+	)
+	if err != nil || !historyVerified {
+		return 0
+	}
+	lastConvSnap, lastConvVerified, err := loadAntigravityLastConversationsSnapshot(
+		filepath.Join(root, "cache", "last_conversations.json"),
+	)
+	if err != nil || !lastConvVerified {
+		return 0
+	}
+	summaries := loadAntigravitySummaries(context.Background(), root)
+	if summaries.err != nil {
+		return 0
+	}
+
+	h := fnv.New64a()
+	// Domain separator 0xA6 is dedicated to antigravity-cli stat digests.
+	_, _ = h.Write([]byte{0xA6})
+	writeStatKey := func(label, itemPath string, k antigravityFileStatKey) {
+		var buf [32]byte
+		_, _ = fmt.Fprintf(h, "%s\x00%d\x00%s\x00", label, len(itemPath), itemPath)
+		binary.LittleEndian.PutUint64(buf[:8], uint64(k.size))
+		binary.LittleEndian.PutUint64(buf[8:16], uint64(k.mtime))
+		binary.LittleEndian.PutUint64(buf[16:24], uint64(k.ctime))
+		binary.LittleEndian.PutUint64(buf[24:32], k.inode)
+		_, _ = h.Write(buf[:])
+	}
+	writeStatKey("source", clean, srcKey)
+
+	companions := antigravityCLIProviderCompanionPaths(clean)
+	sort.Strings(companions)
+	var prev string
+	for _, companion := range companions {
+		if companion == "" || companion == prev {
+			continue
+		}
+		prev = companion
+		info, statErr := os.Stat(companion)
+		if errors.Is(statErr, fs.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return 0
+		}
+		if info.IsDir() || !antigravityCompanionCounts(companion, info) {
+			continue
+		}
+		ctime, verified := codexIndexChangeTime(companion, info)
+		if !verified {
+			return 0
+		}
+		inode, _ := sourceFileIdentityForPath(companion, info)
+		if inode == 0 {
+			return 0
+		}
+		writeStatKey("companion", companion, antigravityFileStatKey{
+			size:  info.Size(),
+			mtime: info.ModTime().UnixNano(),
+			ctime: ctime,
+			inode: inode,
+		})
+	}
+
+	if historySnap.exists {
+		_, _ = h.Write([]byte{1})
+		if taggedSum, hasTagged := historySnap.byID[id]; hasTagged {
+			_, _ = h.Write([]byte{1})
+			_, _ = h.Write(taggedSum[:])
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+		if historySnap.hasUntagged {
+			_, _ = h.Write([]byte{1})
+			_, _ = h.Write(historySnap.untagged[:])
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+
+	// Match buildAntigravityCLIProjectMap precedence:
+	// history.jsonl -> overridden by cache/last_conversations.json -> fallback to summaries.
+	workspace := historySnap.workspaceByID[id]
+	if ws, ok := lastConvSnap.byID[id]; ok && ws != "" {
+		workspace = ws
+	}
+	if workspace == "" {
+		workspace = summaries.byID[id].workspace
+	}
+	_, _ = fmt.Fprintf(h, "workspace\x00%d\x00%s\x00", len(workspace), workspace)
+	summaryDigest := summaries.fingerprintDigest(id)
+	_, _ = fmt.Fprintf(h, "summary\x00%d\x00%s\x00", len(summaryDigest), summaryDigest)
+
+	sum := h.Sum64()
+	if sum == 0 {
+		return 1
+	}
+	return sum
 }
 
 type fakeFileInfo struct {

@@ -12483,6 +12483,8 @@ func TestProviderStoredFreshnessDecision(t *testing.T) {
 		{name: "required matching hash", agent: parser.AgentOpenCode, mtime: 100, required: true, want: true, wantReads: 1},
 		{name: "required changed hash", agent: parser.AgentOpenCode, mtime: 100, required: true, changedHash: true, wantReads: 1},
 		{name: "hash overrides shared stat", agent: parser.AgentHermes, mtime: 200, want: true, wantReads: 1},
+		{name: "antigravity cli hash overrides shared stat", agent: parser.AgentAntigravityCLI, mtime: 200, required: true, want: true, wantReads: 1},
+		{name: "antigravity cli changed hash reparses", agent: parser.AgentAntigravityCLI, mtime: 200, required: true, changedHash: true, wantReads: 1},
 		{name: "stale data version", agent: parser.AgentVibe, mtime: 100, stale: true},
 		{name: "project needs reparse", agent: parser.AgentVibe, mtime: 100, project: "_home_user_app"},
 	} {
