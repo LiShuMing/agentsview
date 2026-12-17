@@ -148,6 +148,100 @@ func TestAnalyzeHeuristics_RepeatedPrompts(t *testing.T) {
 	assert.Equal(t, 1, got.DuplicatePromptCount)
 }
 
+func TestAnalyzeHeuristics_DuplicatePromptsIgnoreHarnessWrappers(t *testing.T) {
+	const annotationHeader = "\n# Response annotations:\n" +
+		"Each item contains text selected from an earlier Codex response and may include a user comment. " +
+		"Treat items as Annotation 1, Annotation 2, and so on in array order. " +
+		"Use every selection as context and address every comment. " +
+		"For every annotation you address, include `:codex-annotation{index=\"N\" id=\"ID\"}`, " +
+		"where N is its one-based array position and ID is its exact id (omit the id attribute if absent). " +
+		"Do not use unstructured annotation labels.\n"
+
+	wrapAnnotation := func(id, selection, comment, request string) string {
+		commentField := ""
+		if comment != "" {
+			commentField = fmt.Sprintf(`,"comment":%q`, comment)
+		}
+		return annotationHeader +
+			"<response-annotations>\n" +
+			fmt.Sprintf(`[{"id":%q,"text":%q%s,"source":{"messageId":"msg_1","turnId":"turn_1","startOffset":10,"endOffset":40}}]`, id, selection, commentField) +
+			"\n</response-annotations>\n\n## My request:\n" + request + "\n"
+	}
+
+	wrapQuestionReply := func(callID, question, answer string) string {
+		return "<send_user_message_question_reply>\n" +
+			fmt.Sprintf(`[{"questionItemId":"[\"request_user_input_async\",\"%s\",0]","question":%q,"answer":%q}]`, callID, question, answer) +
+			"\n</send_user_message_question_reply>\n"
+	}
+
+	tests := []struct {
+		name string
+		msgs []HeuristicMessage
+		want int
+	}{
+		{
+			name: "skips repeated raft inbox notices",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: "[Raft inbox notice:\nInbox update: 1 message pending your read across all conversations; 1 changed target\n#general · 1 unread · latest @Alice\n  read: raft inbox read --target \"#general\"\n]"},
+				{Role: "assistant", Content: "Checked inbox."},
+				{Role: "user", Content: "[Raft inbox notice:\nInbox update: 1 message pending your read across all conversations; 1 changed target\n#general · 1 unread · latest @Bob\n  read: raft inbox read --target \"#general\"\n]"},
+			},
+			want: 0,
+		},
+		{
+			name: "skips archived codex open page wrappers",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: `<external_codex_apps_open_page>{"page_id":null}</external_codex_apps_open_page>`},
+				{Role: "user", Content: `<external_codex_apps_open_page>{"page_id":null}</external_codex_apps_open_page>`},
+			},
+			want: 0,
+		},
+		{
+			name: "distinct response annotations are not duplicates",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: wrapAnnotation("id-1", "First highlighted block", "", "Can this interface be narrowed further?")},
+				{Role: "assistant", Content: "Yes, we can narrow it."},
+				{Role: "user", Content: wrapAnnotation("id-2", "Second highlighted block", "", "Does the same plan support approximate counts?")},
+			},
+			want: 0,
+		},
+		{
+			name: "identical substantive response annotation requests still count",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: wrapAnnotation("id-1", "First highlighted block", "", "Please fix the failing tests in the backend scorer and keep changes small.")},
+				{Role: "assistant", Content: "Working on it."},
+				{Role: "user", Content: wrapAnnotation("id-2", "Second highlighted block", "", "Please fix the failing tests in the backend scorer and keep changes small.")},
+			},
+			want: 1,
+		},
+		{
+			name: "distinct question replies are not duplicates",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: wrapQuestionReply("call_1", "Which environment should I use for this check?", "Use the local staging profile for the first check.")},
+				{Role: "assistant", Content: "Using staging."},
+				{Role: "user", Content: wrapQuestionReply("call_2", "Which ticket should I attach to this change?", "Create a fresh subtask under the tracking milestone.")},
+			},
+			want: 0,
+		},
+		{
+			name: "identical substantive question replies still count",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: wrapQuestionReply("call_1", "First question?", "Please keep the existing migration format and add regression tests.")},
+				{Role: "assistant", Content: "Understood."},
+				{Role: "user", Content: wrapQuestionReply("call_2", "Second question?", "Please keep the existing migration format and add regression tests.")},
+			},
+			want: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := AnalyzeHeuristics(HeuristicInput{Messages: tt.msgs})
+			assert.Equal(t, tt.want, got.DuplicatePromptCount)
+		})
+	}
+}
+
 func TestCountDuplicatePromptsAllocationGrowthStaysNearLinear(t *testing.T) {
 	prompts := func(count int) []promptInfo {
 		items := make([]promptInfo, count)

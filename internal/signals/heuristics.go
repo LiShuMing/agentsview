@@ -617,17 +617,18 @@ func countDuplicatePrompts(prompts []promptInfo) int {
 	touched := make([]int, 0, len(prompts))
 	repeats := 0
 	for _, p := range prompts {
-		if isControlPrompt(p.Normalized) ||
-			len(p.Normalized) < 20 || len(p.Tokens) < 4 {
+		normalized, tokens, ok := duplicatePromptCandidate(p)
+		if !ok || isControlPrompt(normalized) ||
+			len(normalized) < 20 || len(tokens) < 4 {
 			continue
 		}
-		if _, ok := seenNormalized[p.Normalized]; ok {
+		if _, ok := seenNormalized[normalized]; ok {
 			repeats++
 			continue
 		}
 
-		tokenFrequencies := make(map[string]int, len(p.Tokens))
-		for _, token := range p.Tokens {
+		tokenFrequencies := make(map[string]int, len(tokens))
+		for _, token := range tokens {
 			tokenFrequencies[token]++
 		}
 
@@ -661,8 +662,8 @@ func countDuplicatePrompts(prompts []promptInfo) int {
 		}
 
 		promptIndex := len(seenTokenCounts)
-		seenNormalized[p.Normalized] = struct{}{}
-		seenTokenCounts = append(seenTokenCounts, len(p.Tokens))
+		seenNormalized[normalized] = struct{}{}
+		seenTokenCounts = append(seenTokenCounts, len(tokens))
 		for token, frequency := range tokenFrequencies {
 			postings[token] = append(postings[token], promptTokenPosting{
 				promptIndex: promptIndex,
@@ -671,6 +672,115 @@ func countDuplicatePrompts(prompts []promptInfo) int {
 		}
 	}
 	return repeats
+}
+
+// duplicatePromptCandidate returns the normalized text and tokens to compare
+// for duplicate-prompt detection, or ok=false when the turn is a synthetic
+// harness notice or a wrapper whose user-authored portion is empty.
+func duplicatePromptCandidate(p promptInfo) (string, []string, bool) {
+	if p.Content == "" {
+		return p.Normalized, p.Tokens, true
+	}
+	trimmed := strings.TrimSpace(p.Content)
+	if isSyntheticHarnessNotice(trimmed) {
+		return "", nil, false
+	}
+	if unwrapped, matched := unwrapHarnessPromptForDedup(trimmed); matched {
+		normalized := normalizePrompt(unwrapped)
+		if normalized == "" {
+			return "", nil, false
+		}
+		return normalized, promptTokens(normalized), true
+	}
+	return p.Normalized, p.Tokens, true
+}
+
+func isSyntheticHarnessNotice(trimmed string) bool {
+	if (strings.HasPrefix(trimmed, "[Raft inbox notice:") ||
+		strings.HasPrefix(trimmed, "[Raft task notice:")) &&
+		strings.HasSuffix(trimmed, "]") {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "<external_codex_apps_open_page>") &&
+		strings.HasSuffix(trimmed, "</external_codex_apps_open_page>")
+}
+
+// unwrapHarnessPromptForDedup extracts the user-authored portion of structured
+// harness wrappers (Codex response annotations and async question replies) so
+// shared boilerplate framing and metadata keys do not trigger false duplicate
+// matches across distinct turns.
+func unwrapHarnessPromptForDedup(trimmed string) (string, bool) {
+	if text, ok := unwrapCodexResponseAnnotations(trimmed); ok {
+		return text, true
+	}
+	if text, ok := unwrapCodexQuestionReply(trimmed); ok {
+		return text, true
+	}
+	return "", false
+}
+
+func unwrapCodexResponseAnnotations(trimmed string) (string, bool) {
+	const (
+		header   = "# Response annotations:"
+		openTag  = "<response-annotations>"
+		closeTag = "</response-annotations>"
+		reqHead  = "## My request:"
+	)
+	if !strings.HasPrefix(trimmed, header) {
+		return "", false
+	}
+	_, afterOpen, ok := strings.Cut(trimmed, openTag)
+	if !ok {
+		return "", false
+	}
+	rawJSON, afterClose, ok := strings.Cut(afterOpen, closeTag)
+	if !ok {
+		return "", false
+	}
+
+	var parts []string
+	var items []struct {
+		Comment string `json:"comment"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rawJSON)), &items); err == nil {
+		for _, item := range items {
+			if c := strings.TrimSpace(item.Comment); c != "" {
+				parts = append(parts, c)
+			}
+		}
+	}
+	rest := strings.TrimSpace(afterClose)
+	if afterReq, ok := strings.CutPrefix(rest, reqHead); ok {
+		rest = strings.TrimSpace(afterReq)
+	}
+	if rest != "" {
+		parts = append(parts, rest)
+	}
+	return strings.Join(parts, "\n"), true
+}
+
+func unwrapCodexQuestionReply(trimmed string) (string, bool) {
+	const (
+		openTag  = "<send_user_message_question_reply>"
+		closeTag = "</send_user_message_question_reply>"
+	)
+	if !strings.HasPrefix(trimmed, openTag) || !strings.HasSuffix(trimmed, closeTag) {
+		return "", false
+	}
+	inner := strings.TrimSpace(trimmed[len(openTag) : len(trimmed)-len(closeTag)])
+	var items []struct {
+		Answer string `json:"answer"`
+	}
+	if err := json.Unmarshal([]byte(inner), &items); err != nil {
+		return "", true
+	}
+	var parts []string
+	for _, item := range items {
+		if a := strings.TrimSpace(item.Answer); a != "" {
+			parts = append(parts, a)
+		}
+	}
+	return strings.Join(parts, "\n"), true
 }
 
 func jaccardFromOverlap(currentUnique, previousTotal, intersections int) float64 {

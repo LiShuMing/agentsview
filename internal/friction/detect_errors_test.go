@@ -96,3 +96,90 @@ func TestDetectErrorsNoiseName(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectErrorsUnwrapsBashEnvelope(t *testing.T) {
+	tests := []struct {
+		name     string
+		toolName string
+		noise    string
+		raw      string
+		wantText string
+		emitted  bool
+	}{
+		{
+			name:     "unwraps truncated run_command preview with duration",
+			toolName: "run_command",
+			noise:    "bash",
+			raw: "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\n\n" +
+				"Here is a preview with the middle of the output truncated:\n" +
+				"Duration: 26s\n" +
+				"Command exited with code 1.\n\n" +
+				"Command output:\n" +
+				"ERROR: target build failed\n",
+			wantText: "ERROR: target build failed",
+			emitted:  true,
+		},
+		{
+			name:     "unwraps truncated canceled command with timestamps",
+			toolName: "run_command",
+			noise:    "bash",
+			raw: "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\n\n" +
+				"Here is a preview with the middle of the output truncated:\n" +
+				"Created At: 2026-12-12T10:12:34+08:00\n" +
+				"Completed At: 2026-12-12T10:12:45+08:00\n" +
+				"Command was terminated by signal or canceled.\n\n" +
+				"Command output:\n" +
+				"rm: cannot remove '/cache/file': Permission denied\n",
+			wantText: "rm: cannot remove '/cache/file': Permission denied",
+			emitted:  true,
+		},
+		{
+			name:     "unwraps non-truncated exit envelope so duration does not split fingerprints",
+			toolName: "run_command",
+			noise:    "bash",
+			raw: "Duration: 48s\n" +
+				"Command exited with code 1.\n\n" +
+				"Command output:\n" +
+				"Traceback (most recent call last):\n  File \"check.py\", line 1\nKeyError: 'id'\n",
+			wantText: "Traceback (most recent call last):\n  File \"check.py\", line 1\nKeyError: 'id'",
+			emitted:  true,
+		},
+		{
+			name:     "keeps status line when command output body is empty",
+			toolName: "run_command",
+			noise:    "bash",
+			raw:      "Duration: 2s\nCommand exited with code 1.\n\nCommand output:\n   \n",
+			wantText: "Command exited with code 1.",
+			emitted:  true,
+		},
+		{
+			name:     "bare timeout inside unwrapped envelope is still expected noise",
+			toolName: "run_command",
+			noise:    "bash",
+			raw:      "Command exited with code 124.\n\nCommand output:\nCommand timed out after 30 seconds.\n",
+			emitted:  false,
+		},
+		{
+			name:     "non-bash tool preserves raw text verbatim",
+			toolName: "Read",
+			noise:    "read",
+			raw:      "Command exited with code 1.\n\nCommand output:\nliteral file contents",
+			wantText: "Command exited with code 1.\n\nCommand output:\nliteral file contents",
+			emitted:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := failedTool(tt.toolName, tt.raw)
+			msg.NoiseName = tt.noise
+			got := DetectErrors([]Message{msg}, "s1")
+			if !tt.emitted {
+				assert.Empty(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantText, got[0].Text)
+		})
+	}
+}

@@ -3203,7 +3203,8 @@ func isCodexSystemMessage(content string) bool {
 		isCodexTurnAbortedMessage(content) ||
 		strings.HasPrefix(trimmed, "<skill>") ||
 		isCodexSubagentNotification(content) ||
-		isCodexGoalContext(content)
+		isCodexGoalContext(content) ||
+		isCodexOpenPageMessage(content)
 }
 
 // stripCodexRecommendedPlugins removes the plugin-discovery envelope
@@ -3247,6 +3248,8 @@ func stripCodexSystemPrefix(content string) string {
 			closeTag = "</environment_context>"
 		case strings.HasPrefix(trimmed, "<INSTRUCTIONS>"):
 			closeTag = "</INSTRUCTIONS>"
+		case strings.HasPrefix(trimmed, "<external_codex_apps_open_page>"):
+			closeTag = "</external_codex_apps_open_page>"
 		default:
 			return content
 		}
@@ -3293,6 +3296,16 @@ func isCodexSubagentNotification(content string) bool {
 		strings.TrimSpace(content),
 		"<subagent_notification>",
 	)
+}
+
+// isCodexOpenPageMessage reports whether content is a Codex App
+// open-page context wrapper emitted as a role=user item. Require both
+// opening and closing tags at the outer boundaries so a genuine user
+// message quoting the tag inside prose is preserved.
+func isCodexOpenPageMessage(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	return strings.HasPrefix(trimmed, "<external_codex_apps_open_page>") &&
+		strings.HasSuffix(trimmed, "</external_codex_apps_open_page>")
 }
 
 func codexIncrementalNeedsFullParse(line string) bool {

@@ -944,7 +944,12 @@ fixtures retain this field; missing identities remain source-local.
   `model_provider_id` as `openai` and `service_tier` as `priority`; Codex can
   omit that selected tier from requests for models that do not advertise
   support. Trailing `thread_settings_applied` bookkeeping records appended to
-  idle rollouts do not advance session `started_at`/`ended_at` bounds.
+  idle rollouts do not advance session `started_at`/`ended_at` bounds. Codex
+  App also injects standalone or leading
+  `<external_codex_apps_open_page>...</external_codex_apps_open_page>`
+  UI-state wrappers as `role=user` items; Agentsview strips them as system
+  envelopes while preserving genuine user prompts that quote the tag inside
+  prose.
 
 - **Screenshot intake (checked 2026-10-24):** Ordinary sync accepted sanitized
   native JSONL with `encrypted_content` explicitly omitted. The local parser's

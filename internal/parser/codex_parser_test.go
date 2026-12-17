@@ -2777,6 +2777,28 @@ func TestParseCodexSession_EdgeCases(t *testing.T) {
 			"goal continuation context must not count as user turns")
 	})
 
+	t.Run("skips codex open page context wrapper", func(t *testing.T) {
+		openPage := `<external_codex_apps_open_page>{"page_id":null}</external_codex_apps_open_page>`
+		prefixed := openPage + "\nInspect the failing test."
+		quoted := "Why did the log include " + openPage + " here?"
+		content := testjsonl.JoinJSONL(
+			testjsonl.CodexSessionMetaJSON("abc", "/tmp", "user", tsEarly),
+			testjsonl.CodexMsgJSON("user", openPage, tsEarlyS1),
+			testjsonl.CodexMsgJSON("user", prefixed, "2024-01-01T10:00:02Z"),
+			testjsonl.CodexMsgJSON("assistant", "Checking it now.", "2024-01-01T10:00:03Z"),
+			testjsonl.CodexMsgJSON("user", openPage, "2024-01-01T10:00:04Z"),
+			testjsonl.CodexMsgJSON("user", quoted, "2024-01-01T10:00:05Z"),
+		)
+		sess, msgs := runCodexParserTest(t, "test.jsonl", content, false)
+		require.NotNil(t, sess)
+		require.Len(t, msgs, 3)
+		assert.Equal(t, "Inspect the failing test.", msgs[0].Content)
+		assert.Equal(t, "Checking it now.", msgs[1].Content)
+		assert.Equal(t, quoted, msgs[2].Content)
+		assert.Equal(t, 2, sess.UserMessageCount,
+			"open-page UI state wrappers must not count as user turns")
+	})
+
 	t.Run("keeps non-goal codex internal contexts", func(t *testing.T) {
 		cases := []struct {
 			name    string
