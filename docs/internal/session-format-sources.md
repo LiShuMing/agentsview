@@ -943,7 +943,8 @@ fixtures retain this field; missing identities remain source-local.
   Agentsview estimates Fast when the latest settings record
   `model_provider_id` as `openai` and `service_tier` as `priority`; Codex can
   omit that selected tier from requests for models that do not advertise
-  support.
+  support. Trailing `thread_settings_applied` bookkeeping records appended to
+  idle rollouts do not advance session `started_at`/`ended_at` bounds.
 
 - **Screenshot intake (checked 2026-10-24):** Ordinary sync accepted sanitized
   native JSONL with `encrypted_content` explicitly omitted. The local parser's

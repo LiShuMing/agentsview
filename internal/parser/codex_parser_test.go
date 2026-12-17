@@ -4245,6 +4245,42 @@ func TestCodexServiceTierMessages(t *testing.T) {
 	}
 }
 
+func TestCodexTrailingThreadSettingsAppliedDoesNotAdvanceEndedAt(t *testing.T) {
+	t.Parallel()
+	const (
+		tsMeta     = "2026-09-08T09:53:42Z"
+		tsUser     = "2026-09-08T09:54:00Z"
+		tsReply    = "2026-09-30T07:19:00Z"
+		tsSettings = "2026-12-17T06:52:48Z"
+	)
+	prefix := testjsonl.JoinJSONL(
+		testjsonl.CodexSessionMetaJSON("trailing-settings", "/workspace/app", "cli", tsMeta),
+		testjsonl.CodexMsgJSON("user", "Run check", tsUser),
+		testjsonl.CodexMsgJSON("assistant", "All good", tsReply),
+	)
+	settingsLine := `{"timestamp":"` + tsSettings + `","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model_provider_id":"openai","service_tier":"priority"}}}` + "\n"
+
+	path := filepath.Join(t.TempDir(), "rollout-2026-09-08T09-53-42-trailing-settings.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(prefix+settingsLine), 0o600))
+
+	// Full parse must keep EndedAt at the last conversation turn, not the
+	// later settings bookkeeping event.
+	sess, msgs, err := parseCodexTestSession(t, path, "local", false)
+	require.NoError(t, err)
+	require.NotNil(t, sess)
+	require.Len(t, msgs, 2)
+	wantEnd, err := time.Parse(time.RFC3339, tsReply)
+	require.NoError(t, err)
+	assert.Equal(t, wantEnd, sess.EndedAt)
+
+	// Incremental parse covering only the appended settings line must emit no
+	// messages and leave endedAt zero so the stored session's ended_at does not drift.
+	incMsgs, incEndedAt, _, err := parseCodexTestSessionFrom(t, path, int64(len(prefix)), len(msgs), false)
+	require.NoError(t, err)
+	assert.Empty(t, incMsgs)
+	assert.True(t, incEndedAt.IsZero(), "trailing thread_settings_applied must not produce a non-zero incremental endedAt")
+}
+
 // A token_count that no assistant message in its turn can take becomes a
 // hidden usage-only row. A cold resume rebuilds the prefix with the seed sink,
 // so the seed must emit that row at the same ordinal as the full parse, or a

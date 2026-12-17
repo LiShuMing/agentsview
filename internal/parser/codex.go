@@ -387,11 +387,19 @@ func (b *codexSessionBuilder) processLine(ctx context.Context,
 	line string,
 ) (skip bool, err error) {
 	b.sourceLine++
-	if gjson.Get(line, "type").Str == codexTypeTurnContext {
+	lineType := gjson.Get(line, "type").Str
+	if lineType == codexTypeTurnContext {
 		b.sourceTurnID = strings.Clone(gjson.Get(line, "payload.turn_id").Str)
 		b.sourceTurnContexts = append(b.sourceTurnContexts, b.sourceTurnID)
 		b.sourceInTurn = true
 	}
+	payload := gjson.Get(line, "payload")
+	// thread_settings_applied is settings bookkeeping that Codex can append to
+	// an idle rollout long after the last conversation turn; do not let it
+	// advance session activity bounds.
+	isThreadSettingsApplied := lineType == codexTypeEventMsg &&
+		payload.Get("type").Str == "thread_settings_applied"
+
 	tsStr := gjson.Get(line, "timestamp").Str
 	ts := parseTimestamp(tsStr)
 	b.sourceTimestamp = ts
@@ -399,16 +407,14 @@ func (b *codexSessionBuilder) processLine(ctx context.Context,
 		if tsStr != "" {
 			logParseError(tsStr)
 		}
-	} else {
+	} else if !isThreadSettingsApplied {
 		if b.startedAt.IsZero() {
 			b.startedAt = ts
 		}
 		b.endedAt = ts
 	}
 
-	payload := gjson.Get(line, "payload")
-
-	switch gjson.Get(line, "type").Str {
+	switch lineType {
 	case codexTypeSessionMeta:
 		if b.forkGate.suppressesSessionMeta(payload) {
 			// A forked rollout replays the parent's session_meta
