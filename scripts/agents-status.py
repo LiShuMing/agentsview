@@ -9,6 +9,7 @@ import datetime as dt
 import glob
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -140,6 +141,7 @@ def collect_agentsview_state(
     data_dir: str,
     tz: str,
     focus_project: str = "",
+    default_home_data_dir: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {"api_base": api_base, "data_dir": data_dir}
     daemon_up = False
@@ -198,11 +200,53 @@ def collect_agentsview_state(
                 out["focus_project_signals_7d_error"] = str(exc)
 
     db_path = os.path.join(data_dir, "sessions.db")
+    if os.path.exists(data_dir):
+        try:
+            usage = shutil.disk_usage(data_dir)
+            if usage.total > 0:
+                # Match `df` non-root capacity (used / (used + available)) so
+                # ext4 root-reserved blocks do not under-report pressure.
+                avail = usage.free
+                if hasattr(os, "statvfs"):
+                    vfs = os.statvfs(data_dir)
+                    avail = vfs.f_bavail * vfs.f_frsize
+                denom = usage.used + avail
+                used_pct = round(100.0 * usage.used / denom, 1) if denom > 0 else 0.0
+                out["disk"] = {
+                    "used_pct": used_pct,
+                    "free_gb": round(avail / (1024**3), 1),
+                    "total_gb": round(usage.total / (1024**3), 1),
+                }
+        except OSError:
+            pass
+    home_default = (
+        default_home_data_dir
+        if default_home_data_dir is not None
+        else os.path.expanduser("~/.agentsview")
+    )
+    shadow_db_path = os.path.join(home_default, "sessions.db")
+    if (
+        home_default
+        and os.path.realpath(data_dir) != os.path.realpath(home_default)
+        and os.path.exists(shadow_db_path)
+    ):
+        try:
+            out["shadow_db"] = {
+                "path": shadow_db_path,
+                "size_mb": round(os.path.getsize(shadow_db_path) / (1024 * 1024), 1),
+            }
+        except OSError:
+            pass
     if os.path.exists(db_path):
         try:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
             cur = conn.cursor()
             out["db_size_mb"] = round(os.path.getsize(db_path) / (1024 * 1024), 1)
+            wal_path = db_path + "-wal"
+            if os.path.exists(wal_path):
+                out["wal_size_mb"] = round(os.path.getsize(wal_path) / (1024 * 1024), 1)
+            else:
+                out["wal_size_mb"] = 0.0
             out["ghost_implicit_agy"] = cur.execute(
                 """
                 SELECT COUNT(*) FROM sessions
@@ -214,14 +258,19 @@ def collect_agentsview_state(
                 {"agent": r[0], "total": r[1], "active_24h": r[2], "grade_df": r[3]}
                 for r in cur.execute(
                     """
-                    SELECT agent,
+                    WITH recent_24h AS (
+                        SELECT DISTINCT session_id FROM messages
+                        WHERE timestamp >= datetime('now', '-1 day')
+                    )
+                    SELECT s.agent,
                            COUNT(*),
-                           SUM(CASE WHEN ended_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END),
-                           SUM(CASE WHEN health_grade IN ('D','F') THEN 1 ELSE 0 END)
-                    FROM sessions
-                    WHERE deleted_at IS NULL
-                      AND NOT (agent = 'antigravity-cli' AND id LIKE 'antigravity-cli:implicit-%' AND message_count = 0)
-                    GROUP BY agent
+                           SUM(CASE WHEN r.session_id IS NOT NULL THEN 1 ELSE 0 END),
+                           SUM(CASE WHEN s.health_grade IN ('D','F') THEN 1 ELSE 0 END)
+                    FROM sessions s
+                    LEFT JOIN recent_24h r ON r.session_id = s.id
+                    WHERE s.deleted_at IS NULL
+                      AND NOT (s.agent = 'antigravity-cli' AND s.id LIKE 'antigravity-cli:implicit-%' AND s.message_count = 0)
+                    GROUP BY s.agent
                     ORDER BY COUNT(*) DESC
                     """
                 )
@@ -244,28 +293,35 @@ def collect_agentsview_state(
                 SELECT COUNT(*),
                        ROUND(COALESCE(SUM(tc.result_content_length), 0) / 1048576.0, 2),
                        ROUND(COALESCE(MAX(tc.result_content_length), 0) / 1024.0, 1)
-                FROM tool_calls tc
-                JOIN sessions s ON s.id = tc.session_id
-                WHERE s.deleted_at IS NULL
-                  AND s.ended_at >= datetime('now', '-7 days')
+                FROM messages m
+                JOIN tool_calls tc ON tc.message_id = m.id
+                JOIN sessions s ON s.id = m.session_id
+                WHERE m.timestamp >= datetime('now', '-7 days')
+                  AND s.deleted_at IS NULL
                   AND COALESCE(tc.result_content_length, 0) >= 102400
                 """
             ).fetchone()
             out["polling_and_bloat_7d"] = {
                 "codex_wait_sleep_calls": cur.execute(
                     """
-                    SELECT COUNT(*) FROM tool_calls tc
-                    JOIN sessions s ON s.id = tc.session_id
-                    WHERE s.deleted_at IS NULL AND s.agent = 'codex'
-                      AND s.ended_at >= datetime('now', '-7 days')
+                    SELECT COUNT(*)
+                    FROM messages m
+                    JOIN tool_calls tc ON tc.message_id = m.id
+                    JOIN sessions s ON s.id = m.session_id
+                    WHERE m.timestamp >= datetime('now', '-7 days')
+                      AND s.deleted_at IS NULL AND s.agent = 'codex'
                       AND tc.tool_name IN ('wait', 'sleep', 'write_stdin')
                     """
                 ).fetchone()[0],
                 "high_compaction_sessions": cur.execute(
                     """
-                    SELECT COUNT(*) FROM sessions
-                    WHERE deleted_at IS NULL AND ended_at >= datetime('now', '-7 days')
-                      AND COALESCE(compaction_count, 0) >= 10
+                    SELECT COUNT(*) FROM sessions s
+                    WHERE s.deleted_at IS NULL
+                      AND COALESCE(s.compaction_count, 0) >= 10
+                      AND EXISTS (
+                          SELECT 1 FROM messages m
+                          WHERE m.session_id = s.id AND m.timestamp >= datetime('now', '-7 days')
+                      )
                     """
                 ).fetchone()[0],
                 "giant_tool_outputs_100k": {
@@ -287,14 +343,17 @@ def collect_agentsview_state(
                 }
                 for r in cur.execute(
                     """
-                    SELECT id, agent, project, health_grade, message_count,
-                           COALESCE(compaction_count, 0), COALESCE(peak_context_tokens, 0),
-                           ended_at
-                    FROM sessions
-                    WHERE deleted_at IS NULL
-                      AND ended_at >= datetime('now', '-48 hours')
-                      AND (COALESCE(compaction_count, 0) >= 3 OR COALESCE(peak_context_tokens, 0) >= 400000)
-                    ORDER BY COALESCE(peak_context_tokens, 0) DESC, COALESCE(compaction_count, 0) DESC
+                    SELECT s.id, s.agent, s.project, s.health_grade, s.message_count,
+                           COALESCE(s.compaction_count, 0), COALESCE(s.peak_context_tokens, 0),
+                           s.ended_at
+                    FROM sessions s
+                    WHERE s.deleted_at IS NULL
+                      AND (COALESCE(s.compaction_count, 0) >= 3 OR COALESCE(s.peak_context_tokens, 0) >= 400000)
+                      AND EXISTS (
+                          SELECT 1 FROM messages m
+                          WHERE m.session_id = s.id AND m.timestamp >= datetime('now', '-48 hours')
+                      )
+                    ORDER BY COALESCE(s.peak_context_tokens, 0) DESC, COALESCE(s.compaction_count, 0) DESC
                     LIMIT 8
                     """
                 )
@@ -512,13 +571,36 @@ def render_text(report: dict[str, Any]) -> None:
 
     ping = av.get("ping", {})
     print(f"=== AgentsView Status ({report['generated_at']}) ===")
+    wal_mb = av.get("wal_size_mb")
+    wal_str = f" wal={wal_mb}MB" if isinstance(wal_mb, (int, float)) and wal_mb > 0 else ""
+    disk = av.get("disk") or {}
+    disk_str = (
+        f" disk={disk['used_pct']}%({disk['free_gb']}GB free)"
+        if isinstance(disk.get("used_pct"), (int, float))
+        else ""
+    )
     if ping:
         print(
             f"  Daemon: pid={ping.get('pid')} version={ping.get('version')} "
-            f"healthy={ping.get('healthy')} db={av.get('db_size_mb', '?')}MB"
+            f"healthy={ping.get('healthy')} db={av.get('db_size_mb', '?')}MB{wal_str}{disk_str}"
         )
     else:
-        print(f"  Daemon: UNREACHABLE ({av.get('ping_error', 'unknown')})")
+        print(f"  Daemon: UNREACHABLE ({av.get('ping_error', 'unknown')}) db={av.get('db_size_mb', '?')}MB{wal_str}{disk_str}")
+
+    storage_warnings: list[str] = []
+    if isinstance(disk.get("used_pct"), (int, float)) and disk["used_pct"] >= 80.0:
+        storage_warnings.append(
+            f"data_dir filesystem {disk['used_pct']}% full ({disk['free_gb']}GB free of {disk['total_gb']}GB)"
+        )
+    if isinstance(wal_mb, (int, float)) and wal_mb >= 128.0:
+        storage_warnings.append(f"large WAL file ({wal_mb}MB); check for sync churn or pinned readers")
+    shadow = av.get("shadow_db")
+    if isinstance(shadow, dict):
+        storage_warnings.append(
+            f"duplicate default-dir archive at {shadow['path']} ({shadow['size_mb']}MB)"
+        )
+    for warn in storage_warnings:
+        print(f"  WARNING: {warn}")
 
     act = av.get("activity_today")
     if isinstance(act, dict):

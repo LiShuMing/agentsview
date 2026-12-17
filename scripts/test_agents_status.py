@@ -131,10 +131,12 @@ class TestAgentsStatus(unittest.TestCase):
                 CREATE TABLE messages (
                     id INTEGER PRIMARY KEY,
                     session_id TEXT,
-                    output_tokens INTEGER
+                    output_tokens INTEGER,
+                    timestamp TEXT
                 );
                 CREATE TABLE tool_calls (
                     id INTEGER PRIMARY KEY,
+                    message_id INTEGER,
                     session_id TEXT,
                     tool_name TEXT,
                     result_content_length INTEGER
@@ -158,17 +160,39 @@ class TestAgentsStatus(unittest.TestCase):
                 );
                 CREATE TABLE skipped_files (path TEXT PRIMARY KEY);
 
+                -- Active session with both recent (1h ago) and stale (30d ago) calls.
                 INSERT INTO sessions VALUES (
                     's1', 'codex', 'demo', 'B', 42, 1, 150000,
-                    datetime('now', '-2 hours'), datetime('now', '-1 hour'), NULL
+                    datetime('now', '-30 days'), datetime('now', '-1 hour'), NULL
                 );
-                INSERT INTO messages VALUES (1, 's1', 25000);
-                INSERT INTO tool_calls VALUES (1, 's1', 'exec', 204800);
-                INSERT INTO tool_calls VALUES (2, 's1', 'wait', 64);
+                INSERT INTO messages VALUES (1, 's1', 25000, datetime('now', '-1 hour'));
+                INSERT INTO messages VALUES (2, 's1', 10000, datetime('now', '-30 days'));
+                INSERT INTO tool_calls VALUES (1, 1, 's1', 'exec', 204800);
+                INSERT INTO tool_calls VALUES (2, 1, 's1', 'wait', 64);
+                -- Historical calls older than 7d must NOT be counted in 7d risk metrics.
+                INSERT INTO tool_calls VALUES (3, 2, 's1', 'exec', 512000);
+                INSERT INTO tool_calls VALUES (4, 2, 's1', 'sleep', 64);
+
+                -- Idle old session whose ended_at drifted today (e.g. metadata event)
+                -- without any messages in the last 7d must NOT appear in 24h/48h/7d alerts.
+                INSERT INTO sessions VALUES (
+                    's-drifted', 'codex', 'legacy', 'F', 5000, 50, 480000,
+                    datetime('now', '-60 days'), datetime('now', '-10 minutes'), NULL
+                );
+                INSERT INTO messages VALUES (3, 's-drifted', 5000, datetime('now', '-20 days'));
+                INSERT INTO tool_calls VALUES (5, 3, 's-drifted', 'wait', 64);
+                INSERT INTO tool_calls VALUES (6, 3, 's-drifted', 'exec', 307200);
                 """
             )
             con.commit()
             con.close()
+
+            wal_path = pathlib.Path(tmpdir) / "sessions.db-wal"
+            wal_path.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+            shadow_dir = pathlib.Path(tmpdir) / "default-home"
+            shadow_dir.mkdir()
+            (shadow_dir / "sessions.db").write_bytes(b"\x00" * (3 * 1024 * 1024))
 
             with mock.patch.object(
                 agents_status,
@@ -176,18 +200,29 @@ class TestAgentsStatus(unittest.TestCase):
                 side_effect=OSError("connection refused"),
             ):
                 state = agents_status.collect_agentsview_state(
-                    "http://127.0.0.1:1", tmpdir, "UTC"
+                    "http://127.0.0.1:1",
+                    tmpdir,
+                    "UTC",
+                    default_home_data_dir=str(shadow_dir),
                 )
 
             self.assertIn("ping_error", state)
             self.assertEqual(
                 state["sessions_by_agent"],
-                [{"agent": "codex", "total": 1, "active_24h": 1, "grade_df": 0}],
+                [{"agent": "codex", "total": 2, "active_24h": 1, "grade_df": 1}],
             )
             giant = state["polling_and_bloat_7d"]["giant_tool_outputs_100k"]
             self.assertEqual(giant["calls"], 1)
             self.assertEqual(giant["max_kb"], 200.0)
             self.assertEqual(state["polling_and_bloat_7d"]["codex_wait_sleep_calls"], 1)
+            self.assertEqual(state["polling_and_bloat_7d"]["high_compaction_sessions"], 0)
+            self.assertEqual(state["bloat_alerts_48h"], [])
+            self.assertEqual(state["wal_size_mb"], 2.0)
+            self.assertIn("used_pct", state["disk"])
+            self.assertEqual(
+                state["shadow_db"],
+                {"path": str(shadow_dir / "sessions.db"), "size_mb": 3.0},
+            )
 
 
 if __name__ == "__main__":
