@@ -1309,10 +1309,11 @@ func TestSyncEngineAntigravityCLI_HistoryChangeBoundsWorkToAffectedSession(t *te
 	}
 
 	// Warm pass: append a tagged history row for conversation 0 only.
-	histBuf.WriteString(fmt.Sprintf(
+	fmt.Fprintf(
+		&histBuf,
 		`{"conversationId":"%s","workspace":"/workspace/proj-0","timestamp":1779000100000,"display":"Follow-up 0"}`+"\n",
 		uuids[0],
-	))
+	)
 	require.NoError(t, os.WriteFile(historyPath, []byte(histBuf.String()), 0o600))
 
 	require.NoError(t, env.engine.SyncPathsContext(t.Context(), []string{historyPath}))
@@ -1339,10 +1340,11 @@ func TestSyncEngineAntigravityCLI_HistoryChangeBoundsWorkToAffectedSession(t *te
 	for i := range total {
 		require.NoError(t, env.db.DeleteProviderStatHash(t.Context(), parser.AgentAntigravityCLI, dbPaths[i]))
 	}
-	histBuf.WriteString(fmt.Sprintf(
+	fmt.Fprintf(
+		&histBuf,
 		`{"conversationId":"%s","workspace":"/workspace/proj-0","timestamp":1779000200000,"display":"Follow-up 0b"}`+"\n",
 		uuids[0],
-	))
+	)
 	require.NoError(t, os.WriteFile(historyPath, []byte(histBuf.String()), 0o600))
 
 	require.NoError(t, env.engine.SyncPathsContext(t.Context(), []string{historyPath}))

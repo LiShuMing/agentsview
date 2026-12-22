@@ -624,7 +624,7 @@ func TestFrictionRecomputeSkipsOversizedHistory(t *testing.T) {
 	fx := newFrictionFixture(t)
 	const id = "large-friction"
 	require.NoError(t, fx.db.UpsertSession(t.Context(), db.Session{ID: id, Agent: "codex", Project: "test", Machine: "local"}))
-	require.NoError(t, fx.db.ReplaceSessionMessages(t.Context(), id, []db.Message{{SessionID: id, Role: "assistant", Content: strings.Repeat("x", 4<<20+1)}}))
+	require.NoError(t, fx.db.ReplaceSessionMessages(t.Context(), id, []db.Message{{SessionID: id, Role: "assistant", Content: strings.Repeat("x", 32<<20+1)}}))
 	loads := fx.db.MessagesLoadCount()
 	_, err := fx.engine.recomputeFrictionFromDatabase(t.Context(), fx.db, id)
 	require.NoError(t, err)

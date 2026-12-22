@@ -12,7 +12,7 @@ const (
 )
 
 // FrictionInputFits applies the friction review budget to loaded rows:
-// 2,000 message, tool-call and result-event rows and 4 MiB of their text.
+// 16,000 message, tool-call and result-event rows and 32 MiB of their text.
 // Every friction path checks it, so a session is reviewed or settled empty
 // the same way whether sync, backfill or hosted ingest sees it.
 func FrictionInputFits(msgs []Message) bool {

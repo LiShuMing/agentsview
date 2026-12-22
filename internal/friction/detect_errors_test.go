@@ -134,6 +134,20 @@ func TestDetectErrorsUnwrapsBashEnvelope(t *testing.T) {
 			emitted:  true,
 		},
 		{
+			name:     "unwraps truncated run_command preview with short preview marker",
+			toolName: "run_command",
+			noise:    "bash",
+			raw: "The tool's output was truncated due to being too long. You can find the full output in a file.\n\n" +
+				"Here is a preview:\n" +
+				"Created At: 2026-12-04T14:25:39+08:00\n" +
+				"Completed At: 2026-12-04T14:25:43+08:00\n" +
+				"Command exited with code 127.\n\n" +
+				"Command output:\n" +
+				"bash: mvn: command not found\n",
+			wantText: "bash: mvn: command not found",
+			emitted:  true,
+		},
+		{
 			name:     "unwraps non-truncated exit envelope so duration does not split fingerprints",
 			toolName: "run_command",
 			noise:    "bash",

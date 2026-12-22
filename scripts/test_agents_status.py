@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for scripts/agents-status.py."""
 
 from __future__ import annotations
@@ -223,6 +222,89 @@ class TestAgentsStatus(unittest.TestCase):
                 state["shadow_db"],
                 {"path": str(shadow_dir / "sessions.db"), "size_mb": 3.0},
             )
+
+    def test_sqlite_ro_uri_handles_special_path_characters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            special_dir = pathlib.Path(tmpdir) / "dir#with?special%chars"
+            special_dir.mkdir()
+            db_path = special_dir / "conversation_summaries.db"
+            con = sqlite3.connect(db_path)
+            con.executescript(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    status TEXT,
+                    not_fully_idle INTEGER,
+                    killed INTEGER,
+                    step_count INTEGER,
+                    last_modified_time TEXT
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'conv-1', 'Test title', 'RUNNING', 1, 0, 7, datetime('now')
+                );
+                """
+            )
+            con.commit()
+            con.close()
+
+            state = agents_status.collect_agy_live_state(str(special_dir))
+            self.assertTrue(state["available"])
+            self.assertNotIn("error", state)
+            self.assertEqual(state["not_fully_idle_count"], 1)
+            self.assertEqual(state["recent_or_busy"][0]["id"], "conv-1")
+
+    def test_collect_agy_live_state_closes_connection_on_query_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = pathlib.Path(tmpdir) / "conversation_summaries.db"
+            con = sqlite3.connect(db_path)
+            con.close()
+
+            opened: list[sqlite3.Connection] = []
+            real_connect = sqlite3.connect
+
+            def tracking_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+                conn = real_connect(*args, **kwargs)
+                opened.append(conn)
+                return conn
+
+            with mock.patch.object(agents_status.sqlite3, "connect", side_effect=tracking_connect):
+                state = agents_status.collect_agy_live_state(tmpdir)
+
+            self.assertTrue(state["available"])
+            self.assertIn("error", state)
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened[0].execute("SELECT 1")
+
+    def test_collect_agentsview_state_closes_connection_on_query_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = pathlib.Path(tmpdir) / "sessions.db"
+            con = sqlite3.connect(db_path)
+            con.close()
+
+            opened: list[sqlite3.Connection] = []
+            real_connect = sqlite3.connect
+
+            def tracking_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+                conn = real_connect(*args, **kwargs)
+                opened.append(conn)
+                return conn
+
+            with (
+                mock.patch.object(
+                    agents_status, "http_get_json", side_effect=OSError("connection refused")
+                ),
+                mock.patch.object(agents_status.sqlite3, "connect", side_effect=tracking_connect),
+            ):
+                state = agents_status.collect_agentsview_state(
+                    "http://127.0.0.1:1", tmpdir, "UTC", default_home_data_dir=tmpdir
+                )
+
+            self.assertIn("db_error", state)
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened[0].execute("SELECT 1")
 
 
 if __name__ == "__main__":

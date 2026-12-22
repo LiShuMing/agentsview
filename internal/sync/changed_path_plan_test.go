@@ -1025,7 +1025,12 @@ func TestPlanChangedPathsAntigravityCompanions(t *testing.T) {
 				for _, suffix := range []string{"", "-wal", "-shm"} {
 					t.Run(suffix, func(t *testing.T) {
 						path := source + suffix
-						require.NoError(t, os.WriteFile(path, nil, 0o600))
+						var payload []byte
+						if suffix == "-wal" {
+							// A WAL with transaction frames exceeds the 32-byte header.
+							payload = make([]byte, 64)
+						}
+						require.NoError(t, os.WriteFile(path, payload, 0o600))
 						plan, err := engine.PlanChangedPathsContext(t.Context(), []string{path})
 						require.NoError(t, err)
 						assert.Empty(t, plan.FallbackProviders,
@@ -1039,8 +1044,14 @@ func TestPlanChangedPathsAntigravityCompanions(t *testing.T) {
 					})
 				}
 
+				require.NoError(t, os.WriteFile(source+"-wal", nil, 0o600))
+				plan, err := engine.PlanChangedPathsContext(t.Context(), []string{source + "-wal"})
+				require.NoError(t, err)
+				assert.Empty(t, plan.Files, "frameless WAL files contain no session changes")
+				assert.Empty(t, plan.FallbackProviders, "frameless WAL files must not fall back")
+
 				require.NoError(t, os.Remove(source+"-shm"))
-				plan, err := engine.PlanChangedPathsContext(t.Context(), []string{source + "-shm"})
+				plan, err = engine.PlanChangedPathsContext(t.Context(), []string{source + "-shm"})
 				require.NoError(t, err)
 				assert.Empty(t, plan.Files)
 				assert.Empty(t, plan.FallbackProviders, "removed SHM files are also non-data")

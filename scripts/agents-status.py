@@ -5,10 +5,13 @@ Antigravity CLI real-time summary state, and Linux /proc snapshots."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import glob
+import http.client
 import json
 import os
+import pathlib
 import shutil
 import sqlite3
 import subprocess
@@ -17,6 +20,14 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 from typing import Any
+
+_HTTP_ERRORS = (OSError, http.client.HTTPException, ValueError)
+_DB_ERRORS = (sqlite3.Error, OSError)
+
+
+def _sqlite_ro_uri(path: str) -> str:
+    """Build a percent-encoded SQLite read-only file URI safe for `#`/`?` paths."""
+    return f"{pathlib.Path(os.path.abspath(path)).as_uri()}?mode=ro"
 
 DEFAULT_API_BASE = os.environ.get("AGENTSVIEW_API_URL", "http://127.0.0.1:8080")
 DEFAULT_DATA_DIR = os.environ.get("AGENTSVIEW_DATA_DIR", os.path.expanduser("~/.agentsview"))
@@ -148,13 +159,13 @@ def collect_agentsview_state(
     try:
         out["ping"] = http_get_json(f"{api_base}/api/ping", timeout=5.0)
         daemon_up = True
-    except Exception as exc:
+    except _HTTP_ERRORS as exc:
         out["ping_error"] = str(exc)
 
     if daemon_up:
         try:
             out["sync_status"] = http_get_json(f"{api_base}/api/v1/sync/status", timeout=5.0)
-        except Exception as exc:
+        except _HTTP_ERRORS as exc:
             out["sync_status_error"] = str(exc)
 
         today = dt.datetime.now().strftime("%Y-%m-%d")
@@ -168,7 +179,7 @@ def collect_agentsview_state(
                 f"{api_base}/api/v1/activity/report?date={today}&timezone={tz_q}",
                 timeout=20.0,
             )
-        except Exception as exc:
+        except _HTTP_ERRORS as exc:
             out["activity_today_error"] = str(exc)
 
         try:
@@ -176,7 +187,7 @@ def collect_agentsview_state(
                 f"{api_base}/api/v1/analytics/signals?from={week_ago}&to={today}&{qs_common}",
                 timeout=15.0,
             )
-        except Exception as exc:
+        except _HTTP_ERRORS as exc:
             out["signals_7d_error"] = str(exc)
 
         try:
@@ -185,7 +196,7 @@ def collect_agentsview_state(
                 timeout=25.0,
             )
             out["usage_30d"] = extract_usage_pricing_summary(usage_30d)
-        except Exception as exc:
+        except _HTTP_ERRORS as exc:
             out["usage_30d_error"] = str(exc)
 
         if focus_project:
@@ -196,7 +207,7 @@ def collect_agentsview_state(
                     f"{api_base}/api/v1/analytics/signals?project={proj_q}&from={week_ago}&to={today}&{qs_common}",
                     timeout=15.0,
                 )
-            except Exception as exc:
+            except _HTTP_ERRORS as exc:
                 out["focus_project_signals_7d_error"] = str(exc)
 
     db_path = os.path.join(data_dir, "sessions.db")
@@ -239,168 +250,169 @@ def collect_agentsview_state(
             pass
     if os.path.exists(db_path):
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            cur = conn.cursor()
-            out["db_size_mb"] = round(os.path.getsize(db_path) / (1024 * 1024), 1)
-            wal_path = db_path + "-wal"
-            if os.path.exists(wal_path):
-                out["wal_size_mb"] = round(os.path.getsize(wal_path) / (1024 * 1024), 1)
-            else:
-                out["wal_size_mb"] = 0.0
-            out["ghost_implicit_agy"] = cur.execute(
-                """
-                SELECT COUNT(*) FROM sessions
-                WHERE deleted_at IS NULL AND agent = 'antigravity-cli'
-                  AND id LIKE 'antigravity-cli:implicit-%' AND message_count = 0
-                """
-            ).fetchone()[0]
-            out["sessions_by_agent"] = [
-                {"agent": r[0], "total": r[1], "active_24h": r[2], "grade_df": r[3]}
-                for r in cur.execute(
+            with contextlib.closing(
+                sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=5.0)
+            ) as conn:
+                cur = conn.cursor()
+                out["db_size_mb"] = round(os.path.getsize(db_path) / (1024 * 1024), 1)
+                wal_path = db_path + "-wal"
+                if os.path.exists(wal_path):
+                    out["wal_size_mb"] = round(os.path.getsize(wal_path) / (1024 * 1024), 1)
+                else:
+                    out["wal_size_mb"] = 0.0
+                out["ghost_implicit_agy"] = cur.execute(
                     """
-                    WITH recent_24h AS (
-                        SELECT DISTINCT session_id FROM messages
-                        WHERE timestamp >= datetime('now', '-1 day')
+                    SELECT COUNT(*) FROM sessions
+                    WHERE deleted_at IS NULL AND agent = 'antigravity-cli'
+                      AND id LIKE 'antigravity-cli:implicit-%' AND message_count = 0
+                    """
+                ).fetchone()[0]
+                out["sessions_by_agent"] = [
+                    {"agent": r[0], "total": r[1], "active_24h": r[2], "grade_df": r[3]}
+                    for r in cur.execute(
+                        """
+                        WITH recent_24h AS (
+                            SELECT DISTINCT session_id FROM messages
+                            WHERE timestamp >= datetime('now', '-1 day')
+                        )
+                        SELECT s.agent,
+                               COUNT(*),
+                               SUM(CASE WHEN r.session_id IS NOT NULL THEN 1 ELSE 0 END),
+                               SUM(CASE WHEN s.health_grade IN ('D','F') THEN 1 ELSE 0 END)
+                        FROM sessions s
+                        LEFT JOIN recent_24h r ON r.session_id = s.id
+                        WHERE s.deleted_at IS NULL
+                          AND NOT (s.agent = 'antigravity-cli' AND s.id LIKE 'antigravity-cli:implicit-%' AND s.message_count = 0)
+                        GROUP BY s.agent
+                        ORDER BY COUNT(*) DESC
+                        """
                     )
-                    SELECT s.agent,
-                           COUNT(*),
-                           SUM(CASE WHEN r.session_id IS NOT NULL THEN 1 ELSE 0 END),
-                           SUM(CASE WHEN s.health_grade IN ('D','F') THEN 1 ELSE 0 END)
-                    FROM sessions s
-                    LEFT JOIN recent_24h r ON r.session_id = s.id
-                    WHERE s.deleted_at IS NULL
-                      AND NOT (s.agent = 'antigravity-cli' AND s.id LIKE 'antigravity-cli:implicit-%' AND s.message_count = 0)
-                    GROUP BY s.agent
-                    ORDER BY COUNT(*) DESC
+                ]
+                out["friction_summary"] = {
+                    "findings": cur.execute("SELECT COUNT(*) FROM friction_findings").fetchone()[0],
+                    "patterns": cur.execute("SELECT COUNT(*) FROM friction_patterns").fetchone()[0],
+                    "frustration_sessions_30d": cur.execute(
+                        """
+                        SELECT COUNT(*) FROM session_frustration_markers f
+                        JOIN sessions s ON s.id = f.session_id
+                        WHERE s.deleted_at IS NULL AND f.count > 0
+                          AND s.ended_at >= datetime('now', '-30 days')
+                        """
+                    ).fetchone()[0],
+                    "skipped_files": cur.execute("SELECT COUNT(*) FROM skipped_files").fetchone()[0],
+                }
+                giant_row = cur.execute(
                     """
-                )
-            ]
-            out["friction_summary"] = {
-                "findings": cur.execute("SELECT COUNT(*) FROM friction_findings").fetchone()[0],
-                "patterns": cur.execute("SELECT COUNT(*) FROM friction_patterns").fetchone()[0],
-                "frustration_sessions_30d": cur.execute(
-                    """
-                    SELECT COUNT(*) FROM session_frustration_markers f
-                    JOIN sessions s ON s.id = f.session_id
-                    WHERE s.deleted_at IS NULL AND f.count > 0
-                      AND s.ended_at >= datetime('now', '-30 days')
-                    """
-                ).fetchone()[0],
-                "skipped_files": cur.execute("SELECT COUNT(*) FROM skipped_files").fetchone()[0],
-            }
-            giant_row = cur.execute(
-                """
-                SELECT COUNT(*),
-                       ROUND(COALESCE(SUM(tc.result_content_length), 0) / 1048576.0, 2),
-                       ROUND(COALESCE(MAX(tc.result_content_length), 0) / 1024.0, 1)
-                FROM messages m
-                JOIN tool_calls tc ON tc.message_id = m.id
-                JOIN sessions s ON s.id = m.session_id
-                WHERE m.timestamp >= datetime('now', '-7 days')
-                  AND s.deleted_at IS NULL
-                  AND COALESCE(tc.result_content_length, 0) >= 102400
-                """
-            ).fetchone()
-            out["polling_and_bloat_7d"] = {
-                "codex_wait_sleep_calls": cur.execute(
-                    """
-                    SELECT COUNT(*)
+                    SELECT COUNT(*),
+                           ROUND(COALESCE(SUM(tc.result_content_length), 0) / 1048576.0, 2),
+                           ROUND(COALESCE(MAX(tc.result_content_length), 0) / 1024.0, 1)
                     FROM messages m
                     JOIN tool_calls tc ON tc.message_id = m.id
                     JOIN sessions s ON s.id = m.session_id
                     WHERE m.timestamp >= datetime('now', '-7 days')
-                      AND s.deleted_at IS NULL AND s.agent = 'codex'
-                      AND tc.tool_name IN ('wait', 'sleep', 'write_stdin')
+                      AND s.deleted_at IS NULL
+                      AND COALESCE(tc.result_content_length, 0) >= 102400
                     """
-                ).fetchone()[0],
-                "high_compaction_sessions": cur.execute(
-                    """
-                    SELECT COUNT(*) FROM sessions s
-                    WHERE s.deleted_at IS NULL
-                      AND COALESCE(s.compaction_count, 0) >= 10
-                      AND EXISTS (
-                          SELECT 1 FROM messages m
-                          WHERE m.session_id = s.id AND m.timestamp >= datetime('now', '-7 days')
-                      )
-                    """
-                ).fetchone()[0],
-                "giant_tool_outputs_100k": {
-                    "calls": giant_row[0] if giant_row else 0,
-                    "total_mb": giant_row[1] if giant_row else 0.0,
-                    "max_kb": giant_row[2] if giant_row else 0.0,
-                },
-            }
-            out["bloat_alerts_48h"] = [
-                {
-                    "id": r[0],
-                    "agent": r[1],
-                    "project": r[2] or "",
-                    "grade": r[3] or "-",
-                    "messages": r[4],
-                    "compactions": r[5],
-                    "peak_ctx_k": round((r[6] or 0) / 1000.0, 1),
-                    "ended_at": r[7],
+                ).fetchone()
+                out["polling_and_bloat_7d"] = {
+                    "codex_wait_sleep_calls": cur.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM messages m
+                        JOIN tool_calls tc ON tc.message_id = m.id
+                        JOIN sessions s ON s.id = m.session_id
+                        WHERE m.timestamp >= datetime('now', '-7 days')
+                          AND s.deleted_at IS NULL AND s.agent = 'codex'
+                          AND tc.tool_name IN ('wait', 'sleep', 'write_stdin')
+                        """
+                    ).fetchone()[0],
+                    "high_compaction_sessions": cur.execute(
+                        """
+                        SELECT COUNT(*) FROM sessions s
+                        WHERE s.deleted_at IS NULL
+                          AND COALESCE(s.compaction_count, 0) >= 10
+                          AND EXISTS (
+                              SELECT 1 FROM messages m
+                              WHERE m.session_id = s.id AND m.timestamp >= datetime('now', '-7 days')
+                          )
+                        """
+                    ).fetchone()[0],
+                    "giant_tool_outputs_100k": {
+                        "calls": giant_row[0] if giant_row else 0,
+                        "total_mb": giant_row[1] if giant_row else 0.0,
+                        "max_kb": giant_row[2] if giant_row else 0.0,
+                    },
                 }
-                for r in cur.execute(
-                    """
-                    SELECT s.id, s.agent, s.project, s.health_grade, s.message_count,
-                           COALESCE(s.compaction_count, 0), COALESCE(s.peak_context_tokens, 0),
-                           s.ended_at
-                    FROM sessions s
-                    WHERE s.deleted_at IS NULL
-                      AND (COALESCE(s.compaction_count, 0) >= 3 OR COALESCE(s.peak_context_tokens, 0) >= 400000)
-                      AND EXISTS (
-                          SELECT 1 FROM messages m
-                          WHERE m.session_id = s.id AND m.timestamp >= datetime('now', '-48 hours')
-                      )
-                    ORDER BY COALESCE(s.peak_context_tokens, 0) DESC, COALESCE(s.compaction_count, 0) DESC
-                    LIMIT 8
-                    """
+                out["bloat_alerts_48h"] = [
+                    {
+                        "id": r[0],
+                        "agent": r[1],
+                        "project": r[2] or "",
+                        "grade": r[3] or "-",
+                        "messages": r[4],
+                        "compactions": r[5],
+                        "peak_ctx_k": round((r[6] or 0) / 1000.0, 1),
+                        "ended_at": r[7],
+                    }
+                    for r in cur.execute(
+                        """
+                        SELECT s.id, s.agent, s.project, s.health_grade, s.message_count,
+                               COALESCE(s.compaction_count, 0), COALESCE(s.peak_context_tokens, 0),
+                               s.ended_at
+                        FROM sessions s
+                        WHERE s.deleted_at IS NULL
+                          AND (COALESCE(s.compaction_count, 0) >= 3 OR COALESCE(s.peak_context_tokens, 0) >= 400000)
+                          AND EXISTS (
+                              SELECT 1 FROM messages m
+                              WHERE m.session_id = s.id AND m.timestamp >= datetime('now', '-48 hours')
+                          )
+                        ORDER BY COALESCE(s.peak_context_tokens, 0) DESC, COALESCE(s.compaction_count, 0) DESC
+                        LIMIT 8
+                        """
+                    )
+                ]
+                out["friction_24h_by_kind"] = dict(
+                    cur.execute(
+                        """
+                        SELECT kind, COUNT(*) FROM friction_findings
+                        WHERE occurred_at >= datetime('now', '-24 hours')
+                        GROUP BY kind
+                        ORDER BY COUNT(*) DESC
+                        """
+                    ).fetchall()
                 )
-            ]
-            out["friction_24h_by_kind"] = dict(
-                cur.execute(
-                    """
-                    SELECT kind, COUNT(*) FROM friction_findings
-                    WHERE occurred_at >= datetime('now', '-24 hours')
-                    GROUP BY kind
-                    ORDER BY COUNT(*) DESC
-                    """
-                ).fetchall()
-            )
-            out["top_friction_patterns_7d"] = [
-                {
-                    "kind": r[0],
-                    "occurrences": r[1],
-                    "sessions": r[2],
-                    "last_seen": r[3],
-                    "title": (r[4] or "").replace("\n", " ")[:100],
-                }
-                for r in cur.execute(
-                    """
-                    SELECT kind, occurrence_count, session_count, last_seen_date, title
-                    FROM friction_patterns
-                    WHERE last_seen_date >= date('now', '-7 days')
-                    ORDER BY session_count DESC, occurrence_count DESC
-                    LIMIT 5
-                    """
-                )
-            ]
-            out["output_tokens_30d_by_agent"] = [
-                {"agent": r[0], "messages": r[1], "output_m": r[2]}
-                for r in cur.execute(
-                    """
-                    SELECT s.agent, COUNT(*), ROUND(SUM(COALESCE(m.output_tokens, 0))/1e6, 2)
-                    FROM messages m JOIN sessions s ON s.id = m.session_id
-                    WHERE s.deleted_at IS NULL AND s.started_at >= datetime('now', '-30 days')
-                      AND COALESCE(m.output_tokens, 0) > 0
-                    GROUP BY s.agent
-                    ORDER BY SUM(COALESCE(m.output_tokens, 0)) DESC
-                    """
-                )
-            ]
-            conn.close()
-        except Exception as exc:
+                out["top_friction_patterns_7d"] = [
+                    {
+                        "kind": r[0],
+                        "occurrences": r[1],
+                        "sessions": r[2],
+                        "last_seen": r[3],
+                        "title": (r[4] or "").replace("\n", " ")[:100],
+                    }
+                    for r in cur.execute(
+                        """
+                        SELECT kind, occurrence_count, session_count, last_seen_date, title
+                        FROM friction_patterns
+                        WHERE last_seen_date >= date('now', '-7 days')
+                        ORDER BY session_count DESC, occurrence_count DESC
+                        LIMIT 5
+                        """
+                    )
+                ]
+                out["output_tokens_30d_by_agent"] = [
+                    {"agent": r[0], "messages": r[1], "output_m": r[2]}
+                    for r in cur.execute(
+                        """
+                        SELECT s.agent, COUNT(*), ROUND(SUM(COALESCE(m.output_tokens, 0))/1e6, 2)
+                        FROM messages m JOIN sessions s ON s.id = m.session_id
+                        WHERE s.deleted_at IS NULL AND s.started_at >= datetime('now', '-30 days')
+                          AND COALESCE(m.output_tokens, 0) > 0
+                        GROUP BY s.agent
+                        ORDER BY SUM(COALESCE(m.output_tokens, 0)) DESC
+                        """
+                    )
+                ]
+        except _DB_ERRORS as exc:
             out["db_error"] = str(exc)
     return out
 
@@ -410,20 +422,21 @@ def collect_agy_live_state(agy_dir: str) -> dict[str, Any]:
     if not os.path.exists(sum_db):
         return {"available": False}
     try:
-        conn = sqlite3.connect(f"file:{sum_db}?mode=ro", uri=True, timeout=3.0)
-        cur = conn.cursor()
-        rows = cur.execute(
-            """
-            SELECT conversation_id, title, status, not_fully_idle, killed,
-                   step_count, last_modified_time
-            FROM conversation_summaries
-            WHERE not_fully_idle != 0
-               OR last_modified_time >= datetime('now', '-30 minutes')
-            ORDER BY last_modified_time DESC
-            LIMIT 20
-            """
-        ).fetchall()
-        conn.close()
+        with contextlib.closing(
+            sqlite3.connect(_sqlite_ro_uri(sum_db), uri=True, timeout=3.0)
+        ) as conn:
+            cur = conn.cursor()
+            rows = cur.execute(
+                """
+                SELECT conversation_id, title, status, not_fully_idle, killed,
+                       step_count, last_modified_time
+                FROM conversation_summaries
+                WHERE not_fully_idle != 0
+                   OR last_modified_time >= datetime('now', '-30 minutes')
+                ORDER BY last_modified_time DESC
+                LIMIT 20
+                """
+            ).fetchall()
         return {
             "available": True,
             "not_fully_idle_count": sum(1 for r in rows if r[3]),
@@ -440,7 +453,7 @@ def collect_agy_live_state(agy_dir: str) -> dict[str, Any]:
                 for r in rows
             ],
         }
-    except Exception as exc:
+    except _DB_ERRORS as exc:
         return {"available": True, "error": str(exc)}
 
 

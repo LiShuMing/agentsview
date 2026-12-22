@@ -49,14 +49,18 @@ func DetectErrors(msgs []Message, subjectID string) []Signal {
 // actual command diagnostic rather than volatile or identical boilerplate.
 func unwrapBashErrorEnvelope(text string) string {
 	const (
-		truncPrefix   = "The tool's output was truncated due to being too long."
-		previewMarker = "Here is a preview with the middle of the output truncated:"
-		outputMarker  = "Command output:"
+		truncPrefix        = "The tool's output was truncated due to being too long."
+		previewMarker      = "Here is a preview with the middle of the output truncated:"
+		shortPreviewMarker = "Here is a preview:"
+		outputMarker       = "Command output:"
 	)
 	rest := strings.TrimSpace(text)
 	if strings.HasPrefix(rest, truncPrefix) {
-		if _, after, ok := strings.Cut(rest, previewMarker); ok {
-			rest = strings.TrimSpace(after)
+		for _, marker := range []string{previewMarker, shortPreviewMarker} {
+			if _, after, ok := strings.Cut(rest, marker); ok {
+				rest = strings.TrimSpace(after)
+				break
+			}
 		}
 	}
 
