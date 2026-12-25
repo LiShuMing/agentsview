@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-12-01
+last_edited: 2026-12-25
 ---
 
 # Session Format Source Inventory
@@ -1460,6 +1460,15 @@ fixtures retain this field; missing identities remain source-local.
   exercises retained input. The regression combining a working directory and a
   file path in one call is synthetic; it covers inputs that contain both
   explicit locations.
+- **Code-Mode `exec` skill inference (checked 2026-12-25):** Observed local
+  Codex `custom_tool_call` `exec` payloads run JavaScript calling
+  `tools.exec_command({cmd: ..., workdir: ...})` (including multi-call
+  `Promise.allSettled` batches and multiline shell scripts) to read `SKILL.md`
+  files. `inferCodexSkillNameWithBase` extracts `cmd`/`command` and optional
+  `workdir`/`cwd` string literals from `tools.exec_command`/`tools.shell_command`
+  calls inside `exec` inputs and routes them through the shared
+  `skillPathsFromCommand` + `skillNameFromPath` pipeline (staying lexical when
+  filesystem discovery is disabled).
 
 - **Git metadata (branch checked 2026-10-09, repository URL checked
   2026-10-15):** Issue
@@ -5542,7 +5551,16 @@ schemas keep their existing ordering behavior.
   exactly and loaded into a descriptor pool. Every one of 26,314 steps in 185
   local conversations decoded against it, with the type and status matching
   the `step_type` and `status` columns. Field 1 is the `CortexStepType`, 4 the
-  status, and 5 `CortexStepMetadata` (`created_at` 1, `tool_call` 4). The
+  `CortexStepStatus` (`DONE=3`, `INVALID=4`, `CLEARED=5`, `CANCELED=6`,
+  `ERROR=7`, `INTERRUPTED=12`; reverified 2026-12-25 against the embedded
+  descriptors and local conversation DBs), and 5 `CortexStepMetadata`
+  (`created_at` 1, `tool_call` 4). Tool result steps carry `Status`
+  (`errored` for `ERROR`/`INVALID`, `error_details` field 31, or a Bash header
+  `Command exited with code N.` with `N > 0`; `cancelled` for
+  `CANCELED`/`INTERRUPTED`; `completed` for `DONE`/`CLEARED`), and Antigravity
+  `read_file`/`run_command` tool calls infer `SkillName` via
+  `inferToolSkillName` while `resolveFilePath` accepts Antigravity's
+  capitalized `Path` argument key. The
   `step` oneof holds the body: `user_input` 19 (`items` 3 → `text` 1,
   `user_response` 2), `planner_response` 20 (`response` 1, `thinking` 3,
   `tool_calls` 7 as `ChatToolCall` with `id` 1, `name` 2, `arguments_json` 3),
@@ -5710,20 +5728,32 @@ schemas keep their existing ordering behavior.
   suffixes (such as `-exp-b`) still normalize against the covering executor
   model while preserving distinct product models ending in generic `-exp`
   (such as `gemini-2.0-flash-exp`). Data version 186 reparses existing
-  `antigravity` and `antigravity-cli` sources in place. Agentsview avoids
+  `antigravity` and `antigravity-cli` sources in place. Reverified 2026-12-25
+  against local Antigravity conversation databases: newer builds emit
+  unnumbered display names (`Gemini Neon (XHigh)`, `Gemini Hydrogen (High)`)
+  alongside wire `response_model` values `gemini-4-neon` and
+  `gemini-4-hydrogen-tiered-high`. Fixed pricing aliases map
+  `gemini-{argon,carbon,hydrogen,neon}` to `gemini/gemini-4-*` (and
+  `PricingResolver` resolves them against both GenAI Prices and flat rows)
+  while preserving the archived model label. Agentsview avoids
   double counting and catalog-prices usage. No provider USD cost is consumed.
-- **Prompt envelope (checked 2026-11-01):** The brain transcript reported in
+- **Prompt envelope (checked 2026-11-01; extended to IDE 2026-12-25):** The
+  brain transcript reported in
   [agentsview#2548](https://github.com/kenn-io/agentsview/issues/2548) wraps
-  CLI prompts in `<USER_REQUEST>` alongside injected `<ADDITIONAL_METADATA>`
-  and `<USER_SETTINGS_CHANGE>` blocks. CLI-owned cleanup recognizes a complete
-  leading request with an `<ADDITIONAL_METADATA>` tail and optional complete
-  `<USER_SETTINGS_CHANGE>`. It removes these blocks from producer user
-  messages and derived titles before history matching. Fixtures cover selected
-  brain, SQLite, and sidecar messages; sidecar fixtures establish consumer
-  behavior, rather than an observed producer emission. Raw history, system
-  rows, literal tags, incomplete envelopes, and empty requests retain their
-  text. Evidence remains `no-public-source`. Ordinary sync repairs existing
-  CLI messages and titles in place, even when source files are unchanged.
+  prompts in `<USER_REQUEST>` alongside injected `<ADDITIONAL_METADATA>`
+  and `<USER_SETTINGS_CHANGE>` blocks. Both `antigravity` (IDE `.db`, sidecar,
+  and standalone brain transcript) and `antigravity-cli` cleanup recognize a
+  complete leading request with an `<ADDITIONAL_METADATA>` tail and optional
+  complete `<USER_SETTINGS_CHANGE>`, removing these blocks from producer user
+  messages and derived titles before history matching. Empty undecryptable
+  `implicit/<uuid>.pb` stubs with zero messages, no trajectory sidecar, and
+  zero usage events are skipped so placeholder files do not create empty
+  sessions. Fixtures cover selected brain, SQLite, and sidecar messages;
+  sidecar fixtures establish consumer behavior, rather than an observed
+  producer emission. Raw history, system rows, literal tags, incomplete
+  envelopes, and empty requests retain their text. Evidence remains
+  `no-public-source`. Ordinary sync repairs existing messages and titles in
+  place, even when source files are unchanged.
 - **Agentsview:** `internal/parser/antigravity_cli.go`,
   `internal/parser/antigravity_crypto.go`,
   `internal/parser/antigravity_brain_transcript.go`, and

@@ -214,6 +214,10 @@ func TestPricingGemini4Models(t *testing.T) {
 		{"gemini-4-carbon", "gemini/gemini-4-carbon", "2", "10", "0.1"},
 		{"gemini-4-hydrogen", "gemini/gemini-4-hydrogen", "1.5", "7.5", "0.075"},
 		{"gemini-4-neon", "gemini/gemini-4-neon", "3", "15", "0.15"},
+		{"gemini-argon", "gemini/gemini-4-argon", "2", "10", "0.1"},
+		{"gemini-carbon", "gemini/gemini-4-carbon", "2", "10", "0.1"},
+		{"gemini-hydrogen", "gemini/gemini-4-hydrogen", "1.5", "7.5", "0.075"},
+		{"gemini-neon", "gemini/gemini-4-neon", "3", "15", "0.15"},
 		{"vertex_ai/gemini-4-neon", "vertex_ai/gemini-4-neon", "3", "15", "0.15"},
 	}
 	for _, tt := range tests {

@@ -20,7 +20,10 @@ const usageSessionPricingIdentityVersion = "usage-session-pricing-v1"
 // changed, leaving unrelated cached rollups untouched.
 // Version 2 re-checks zones after Gemini 4 fixed aliases and display-name slug
 // matching joined pricing resolution.
-const usageZonePricingIdentityVersion = "usage-zone-pricing-v2"
+// Version 3 re-checks zones after unnumbered Gemini 4 short aliases
+// (gemini-argon, gemini-carbon, gemini-hydrogen, gemini-neon) joined pricing
+// resolution.
+const usageZonePricingIdentityVersion = "usage-zone-pricing-v3"
 
 // usagePricingInput's canonical model already applies timestamp-selected aliases.
 type usagePricingInput struct {

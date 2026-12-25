@@ -135,7 +135,7 @@ func (p *antigravityCLIProvider) parseSessionWithStatus(
 	// in for a database that yields nothing. A read error matters only in
 	// the second case, so it is held until a fallback needs the transcript.
 	brainTranscriptEntries, brainTranscriptErr := readAntigravityBrainTranscript(
-		antigravityBrainTranscriptPath(root, id),
+		ctx, antigravityBrainTranscriptPath(root, id),
 	)
 	if os.IsNotExist(brainTranscriptErr) {
 		brainTranscriptErr = nil
@@ -197,7 +197,7 @@ func (p *antigravityCLIProvider) parseSessionWithStatus(
 		// If the database yields nothing, prefer a fallback that covers every step.
 		sidecarPath := strings.TrimSuffix(path, ".db") + ".trajectory.json"
 		tRes, tErr := parseAntigravityCLITrajectory(
-			sidecarPath, dbResult.executors,
+			ctx, sidecarPath, dbResult.executors,
 		)
 		for i := range tRes.messages {
 			normalizeAntigravityCLIUserMessage(&tRes.messages[i], historyPrompts)
@@ -269,7 +269,7 @@ func (p *antigravityCLIProvider) parseSessionWithStatus(
 		// and even a sidecar older than the .pb beats the fallbacks.
 		sidecarPath := strings.TrimSuffix(path, ".pb") + ".trajectory.json"
 		if tRes, err := parseAntigravityCLITrajectory(
-			sidecarPath, nil,
+			ctx, sidecarPath, nil,
 		); err == nil {
 			for i := range tRes.messages {
 				normalizeAntigravityCLIUserMessage(&tRes.messages[i], historyPrompts)
@@ -462,6 +462,14 @@ func (p *antigravityCLIProvider) parseSessionWithStatus(
 		// metadata so zero-message placeholder DBs do not pollute sessions.
 		if ext == ".db" && dbResult.rawStepCount == 0 && !hasTrajectory &&
 			!hasGenMetadata && len(usageEvents) == 0 {
+			return nil, nil, nil, status, nil
+		}
+		// Skip undecryptable implicit/*.pb stubs that yield no messages,
+		// no trajectory sidecar, and no usage events. Implicit streams with
+		// history, brain artifacts, sidecars, or usage still parse under
+		// their distinct implicit- storage ID.
+		if ext == ".pb" && filepath.Base(filepath.Dir(path)) == "implicit" &&
+			!hasTrajectory && len(usageEvents) == 0 {
 			return nil, nil, nil, status, nil
 		}
 		// Usage events still flow for message-less parses (e.g. an
@@ -748,7 +756,7 @@ func normalizedAntigravityPrompt(s string) string {
 }
 
 func normalizeAntigravityCLIUserMessage(msg *ParsedMessage, history map[string]struct{}) {
-	if msg.Role != RoleUser || msg.IsSystem {
+	if !isAntigravityUserTurn(*msg) {
 		return
 	}
 	if _, authored := history[strings.TrimSpace(msg.Content)]; authored {
@@ -2131,7 +2139,24 @@ func canonicalAgyCascadeID(value string) string {
 // The read is size-capped (maxTrajectorySidecarBytes) and unknown step
 // types are silently skipped further down. No content from the sidecar
 // is executed or echoed back over any outbound channel.
+// antigravityTrajectoryToolResultStatus maps a trajectory sidecar step's type,
+// status, and command exit code onto the normalized ParsedToolResult status.
+func antigravityTrajectoryToolResultStatus(step agyStep, resultText string) string {
+	if step.Type == "CORTEX_STEP_TYPE_ERROR_MESSAGE" {
+		return "errored"
+	}
+	category := ""
+	if step.Type == "CORTEX_STEP_TYPE_RUN_COMMAND" {
+		category = "Bash"
+		if step.RunCommand != nil && step.RunCommand.ExitCode != nil && *step.RunCommand.ExitCode != 0 {
+			return "errored"
+		}
+	}
+	return antigravityBrainToolResultStatus(step.Status, category, resultText)
+}
+
 func parseAntigravityCLITrajectory(
+	ctx context.Context,
 	trajectoryPath string,
 	executors []antigravityExecutorMetadata,
 ) (agyTrajectoryParseResult, error) {
@@ -2219,6 +2244,7 @@ func parseAntigravityCLITrajectory(
 					ToolName:  tc.Name,
 					Category:  cat,
 					InputJSON: tc.ArgumentsJSON,
+					SkillName: inferToolSkillName(ctx, tc.Name, tc.ArgumentsJSON),
 				})
 			}
 
@@ -2309,8 +2335,10 @@ func parseAntigravityCLITrajectory(
 			resJSON, _ := json.Marshal(resultText)
 			pendingResults = append(pendingResults, ParsedToolResult{
 				ToolUseID:     tuid,
+				Source:        "tool_result",
 				ContentRaw:    string(resJSON),
 				ContentLength: len(resultText),
+				Status:        antigravityTrajectoryToolResultStatus(step, resultText),
 			})
 			if pendingResultsTime.IsZero() || stepTime.After(pendingResultsTime) {
 				pendingResultsTime = stepTime

@@ -44,6 +44,10 @@ func TestUsageLookupModelResolvesCodexAutoReview(t *testing.T) {
 func TestUsageLookupModelResolvesGemini4(t *testing.T) {
 	assert.Equal(t, "gemini/gemini-4-neon",
 		chUsageLookupModel("gemini-4-neon", "2026-11-21T12:00:00Z"))
+	assert.Equal(t, "gemini/gemini-4-neon",
+		chUsageLookupModel("gemini-neon", "2026-12-20T12:00:00Z"))
+	assert.Equal(t, "gemini/gemini-4-hydrogen",
+		chUsageLookupModel("gemini-hydrogen", "2026-12-20T12:00:00Z"))
 	assert.Equal(t, "vertex_ai/gemini-4-neon",
 		chUsageLookupModel("vertex_ai/gemini-4-neon", "2026-11-21T12:00:00Z"))
 }

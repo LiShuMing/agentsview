@@ -92,8 +92,11 @@ type FixedPricingAlias struct {
 // writes bare Muse Spark ids that match both the meta/ and openrouter/meta/
 // catalog rows, so they map to Meta's own rows. LiteLLM lists Gemini 4 models
 // only under provider-qualified prefixes (gemini/, vertex_ai/, github_copilot/),
-// so bare Gemini 4 ids map to Google's gemini/ rows for flat fallback while
-// GenAI Prices still matches them through Google's provider rules. A static
+// so bare Gemini 4 ids — including the unnumbered display slugs Antigravity
+// emits for Gemini 4 wire models (gemini-neon -> gemini-4-neon,
+// gemini-hydrogen -> gemini-4-hydrogen, etc.) — map to Google's gemini/ rows
+// for flat fallback while GenAI Prices still matches them through Google's
+// provider rules. A static
 // supplemental rate row for these names would hide later catalog updates for
 // the canonical model, including Pydantic time-window rates.
 var fixedPricingAliases = []FixedPricingAlias{
@@ -113,6 +116,10 @@ var fixedPricingAliases = []FixedPricingAlias{
 	{Name: "gemini-4-carbon", Canonical: "gemini/gemini-4-carbon", Exact: true},
 	{Name: "gemini-4-hydrogen", Canonical: "gemini/gemini-4-hydrogen", Exact: true},
 	{Name: "gemini-4-neon", Canonical: "gemini/gemini-4-neon", Exact: true},
+	{Name: "gemini-argon", Canonical: "gemini/gemini-4-argon", Exact: true},
+	{Name: "gemini-carbon", Canonical: "gemini/gemini-4-carbon", Exact: true},
+	{Name: "gemini-hydrogen", Canonical: "gemini/gemini-4-hydrogen", Exact: true},
+	{Name: "gemini-neon", Canonical: "gemini/gemini-4-neon", Exact: true},
 }
 
 // DateAliasedModels returns the sorted unqualified date-ambiguous

@@ -705,10 +705,15 @@ func isSyntheticHarnessNotice(trimmed string) bool {
 		strings.HasSuffix(trimmed, "</external_codex_apps_open_page>")
 }
 
+var antigravityUserRequestRe = regexp.MustCompile(
+	`(?s)^<USER_REQUEST>(.*)</USER_REQUEST>\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>\s*(?:<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>\s*)?$`,
+)
+
 // unwrapHarnessPromptForDedup extracts the user-authored portion of structured
-// harness wrappers (Codex response annotations and async question replies) so
-// shared boilerplate framing and metadata keys do not trigger false duplicate
-// matches across distinct turns.
+// harness wrappers (Codex response annotations, async question replies, and
+// Antigravity USER_REQUEST/ADDITIONAL_METADATA envelopes) so shared boilerplate
+// framing and metadata keys do not trigger false duplicate matches across
+// distinct turns.
 func unwrapHarnessPromptForDedup(trimmed string) (string, bool) {
 	if text, ok := unwrapCodexResponseAnnotations(trimmed); ok {
 		return text, true
@@ -716,7 +721,22 @@ func unwrapHarnessPromptForDedup(trimmed string) (string, bool) {
 	if text, ok := unwrapCodexQuestionReply(trimmed); ok {
 		return text, true
 	}
+	if text, ok := unwrapAntigravityUserRequest(trimmed); ok {
+		return text, true
+	}
 	return "", false
+}
+
+func unwrapAntigravityUserRequest(trimmed string) (string, bool) {
+	match := antigravityUserRequestRe.FindStringSubmatch(trimmed)
+	if match == nil {
+		return "", false
+	}
+	request := strings.TrimSpace(match[1])
+	if request == "" {
+		return "", false
+	}
+	return request, true
 }
 
 func unwrapCodexResponseAnnotations(trimmed string) (string, bool) {
@@ -992,7 +1012,7 @@ func CommandText(inputJSON string) string {
 	if err := json.Unmarshal([]byte(inputJSON), &payload); err != nil {
 		return inputJSON
 	}
-	for _, key := range []string{"command", "cmd"} {
+	for _, key := range []string{"command", "cmd", "CommandLine"} {
 		if v, ok := payload[key].(string); ok {
 			return v
 		}

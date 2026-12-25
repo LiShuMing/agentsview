@@ -57,7 +57,7 @@ func TestDecodeAntigravityStepBodies(t *testing.T) {
 			want: ParsedMessage{
 				Role: RoleUser,
 				ToolResults: []ParsedToolResult{{
-					ToolUseID: "call_read", ContentRaw: `"package a"`, ContentLength: 9,
+					ToolUseID: "call_read", Source: "tool_result", ContentRaw: `"package a"`, ContentLength: 9, Status: "completed",
 				}},
 			},
 		},
@@ -69,8 +69,10 @@ func TestDecodeAntigravityStepBodies(t *testing.T) {
 				Role: RoleUser,
 				ToolResults: []ParsedToolResult{{
 					ToolUseID:     "call_read",
+					Source:        "tool_result",
 					ContentRaw:    `"Created At: application record"`,
 					ContentLength: 30,
+					Status:        "completed",
 				}},
 			},
 		},
@@ -119,7 +121,7 @@ func TestDecodeAntigravityStepBodies(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := decodeAntigravityStep(4, tt.kind, tt.payload)
+			got, ok := decodeAntigravityStep(t.Context(), 4, tt.kind, tt.payload)
 			if tt.wantNo {
 				assert.False(t, ok)
 				return
@@ -426,4 +428,102 @@ func TestAntigravityFailsWhenNeededBrainTranscriptIsUnreadable(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestDecodeAntigravityStepToolStatusAndSkillInference(t *testing.T) {
+	skillPath := writeTestSkill(t, "debug-skill", "debug-skill")
+	editCall := agTestToolCall{id: "call_edit", name: "edit_file", args: `{"Path":"/w/a.go"}`}
+	bashCall := agTestToolCall{id: "call_bash", name: "run_command", args: `{"CommandLine":"go test ./..."}`}
+	readSkillCall := agTestToolCall{id: "call_skill", name: "read_file", args: `{"Path":` + quoteJSON(t, skillPath) + `}`}
+
+	withStatus := func(status uint64, call agTestToolCall, body ...pbField) []byte {
+		created := encodePB([]pbField{{num: 1, wire: pbWireVarint, varint: 1779000000}})
+		metadata := encodePB([]pbField{
+			{num: 1, wire: pbWireBytes, bytes: created},
+			{num: 4, wire: pbWireBytes, bytes: call.encode()},
+		})
+		fields := append([]pbField{
+			{num: 1, wire: pbWireVarint, varint: 132},
+			{num: agStepStatusField, wire: pbWireVarint, varint: status},
+			{num: 5, wire: pbWireBytes, bytes: metadata},
+		}, body...)
+		return encodePB(fields)
+	}
+	genericText := func(s string) pbField {
+		return pbField{num: 140, wire: pbWireBytes, bytes: encodePB([]pbField{
+			{num: 2, wire: pbWireBytes, bytes: encodePB([]pbField{{num: 1, wire: pbWireBytes, bytes: []byte(s)}})},
+		})}
+	}
+	errDetails := func(s string) pbField {
+		return pbField{num: 31, wire: pbWireBytes, bytes: encodePB([]pbField{
+			{num: 1, wire: pbWireBytes, bytes: []byte(s)},
+		})}
+	}
+
+	statusTests := []struct {
+		name       string
+		payload    []byte
+		wantStatus string
+		wantText   string
+	}{
+		{
+			name:       "DONE tool step maps to completed",
+			payload:    withStatus(agStepStatusDone, editCall, genericText("Applied 1 edit.")),
+			wantStatus: "completed",
+			wantText:   `"Applied 1 edit."`,
+		},
+		{
+			name:       "ERROR tool step maps to errored",
+			payload:    withStatus(agStepStatusError, editCall, errDetails("target content not found")),
+			wantStatus: "errored",
+			wantText:   `"target content not found"`,
+		},
+		{
+			name:       "INVALID tool step maps to errored",
+			payload:    withStatus(agStepStatusInvalid, editCall, errDetails("unknown tool")),
+			wantStatus: "errored",
+			wantText:   `"unknown tool"`,
+		},
+		{
+			name:       "CANCELED tool step maps to cancelled",
+			payload:    withStatus(agStepStatusCanceled, bashCall),
+			wantStatus: "cancelled",
+			wantText:   `""`,
+		},
+		{
+			name:       "DONE Bash step with non-zero exit header maps to errored",
+			payload:    withStatus(agStepStatusDone, bashCall, genericText("Command exited with code 1.\n\nCommand output:\nFAIL")),
+			wantStatus: "errored",
+			wantText:   `"Command exited with code 1.\n\nCommand output:\nFAIL"`,
+		},
+		{
+			name:       "DONE Bash step with exit 0 stays completed even if stdout mentions exit code 1",
+			payload:    withStatus(agStepStatusDone, bashCall, genericText("Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.")),
+			wantStatus: "completed",
+			wantText:   `"Command exited with code 0.\n\nCommand output:\nCommand exited with code 1."`,
+		},
+		{
+			name:       "RUNNING nonterminal step leaves status empty",
+			payload:    withStatus(2, bashCall, genericText("still running")),
+			wantStatus: "",
+			wantText:   `"still running"`,
+		},
+	}
+
+	for _, tt := range statusTests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := decodeAntigravityStep(t.Context(), 1, 132, tt.payload)
+			require.True(t, ok)
+			require.Len(t, got.ToolResults, 1)
+			assert.Equal(t, tt.wantStatus, got.ToolResults[0].Status)
+			assert.Equal(t, tt.wantText, got.ToolResults[0].ContentRaw)
+		})
+	}
+
+	t.Run("planner read_file infers skill name", func(t *testing.T) {
+		got, ok := decodeAntigravityStep(t.Context(), 1, 15, agTestPlannerStep(1779000000, "", "", readSkillCall))
+		require.True(t, ok)
+		require.Len(t, got.ToolCalls, 1)
+		assert.Equal(t, "debug-skill", got.ToolCalls[0].SkillName)
+	})
 }

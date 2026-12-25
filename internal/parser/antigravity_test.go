@@ -1305,11 +1305,15 @@ func TestAntigravityCLIImplicitSessionIDDistinct(t *testing.T) {
 	implPath := filepath.Join(root, "implicit", id+".pb")
 	mustWrite(t, convPath, []byte("x"))
 	mustWrite(t, implPath, []byte("x"))
+	mustWrite(t, filepath.Join(root, "history.jsonl"),
+		[]byte(`{"display":"shared prompt","timestamp":1779000000000,"workspace":"/tmp/proj","conversationId":"`+id+`"}`+"\n"))
 
 	convSess, _, err := parseAntigravityCLITestSession(t, convPath, "", "m")
 	require.NoError(t, err, "parse conv")
+	require.NotNil(t, convSess)
 	implSess, _, err := parseAntigravityCLITestSession(t, implPath, "", "m")
 	require.NoError(t, err, "parse impl")
+	require.NotNil(t, implSess)
 	assert.NotEqual(t, implSess.ID, convSess.ID, "session ids collide")
 	assert.Equal(t, "antigravity-cli:"+id, convSess.ID, "conv id")
 	assert.Equal(t, "antigravity-cli:implicit-"+id, implSess.ID, "impl id")
@@ -3423,6 +3427,68 @@ func TestAntigravityCLISkipsEmptyStubDB(t *testing.T) {
 	assert.Empty(t, usageEvents)
 }
 
+func TestAntigravityCLISkipsEmptyImplicitPB(t *testing.T) {
+	t.Setenv("ANTIGRAVITY_KEY", "")
+	const id = "00000000-1111-2222-3333-dddddddddddd"
+
+	tests := []struct {
+		name       string
+		setup      func(t *testing.T, root string)
+		wantSess   bool
+		wantMsgs   int
+		wantEvents int
+	}{
+		{
+			name:     "empty encrypted implicit pb without sidecars is skipped",
+			setup:    func(t *testing.T, root string) {},
+			wantSess: false,
+		},
+		{
+			name: "implicit pb with history message is preserved",
+			setup: func(t *testing.T, root string) {
+				mustWrite(t, filepath.Join(root, "history.jsonl"),
+					[]byte(`{"display":"implicit prompt","timestamp":1779000000000,"workspace":"/tmp/proj","conversationId":"`+id+`"}`+"\n"))
+			},
+			wantSess: true,
+			wantMsgs: 1,
+		},
+		{
+			name: "implicit pb with metadata-only usage sidecar keeps usage events",
+			setup: func(t *testing.T, root string) {
+				sidecar := `{"steps":[],"generatorMetadata":[{"chatModel":{"modelDisplayName":"Gemini Neon (High)","usage":{"inputTokens":"100","outputTokens":"25"}}}]}`
+				mustWrite(t, filepath.Join(root, "implicit", id+".trajectory.json"), []byte(sidecar))
+			},
+			wantSess:   true,
+			wantEvents: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			mustMkdir(t, filepath.Join(root, "implicit"))
+			pbPath := filepath.Join(root, "implicit", id+".pb")
+			mustWrite(t, pbPath, []byte("encrypted-implicit-payload"))
+			tc.setup(t, root)
+
+			sess, msgs, usageEvents, _, err := parseAntigravityCLITestSessionWithStatus(
+				t, pbPath, "", "test-machine",
+			)
+			require.NoError(t, err)
+			if !tc.wantSess {
+				assert.Nil(t, sess)
+				assert.Empty(t, msgs)
+				assert.Empty(t, usageEvents)
+				return
+			}
+			require.NotNil(t, sess)
+			assert.Equal(t, "antigravity-cli:implicit-"+id, sess.ID)
+			assert.Len(t, msgs, tc.wantMsgs)
+			assert.Len(t, usageEvents, tc.wantEvents)
+		})
+	}
+}
+
 func TestAntigravityCLIZeroByteDB(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -4344,7 +4410,7 @@ func TestDecodeAntigravityStepStructuredUserInput(t *testing.T) {
 	item := encodePB([]pbField{{num: 1, wire: pbWireBytes, bytes: []byte("比较这两个游戏 /grill-me")}, {num: 2, wire: pbWireBytes, bytes: expansion}})
 	items := []pbField{{num: 3, wire: pbWireBytes, bytes: item}}
 	payload := encodePB([]pbField{{num: 19, wire: pbWireBytes, bytes: encodePB(items)}})
-	msg, ok := decodeAntigravityStep(0, 14, payload)
+	msg, ok := decodeAntigravityStep(t.Context(), 0, 14, payload)
 	require.True(t, ok)
 	assert.Equal(t, "比较这两个游戏 /grill-me", msg.Content)
 }

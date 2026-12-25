@@ -232,6 +232,24 @@ func TestAnalyzeHeuristics_DuplicatePromptsIgnoreHarnessWrappers(t *testing.T) {
 			},
 			want: 1,
 		},
+		{
+			name: "distinct Antigravity USER_REQUEST envelopes are not duplicates",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: "<USER_REQUEST>\nExplain the query optimizer join reordering cost model in detail.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-25T10:00:00+08:00.\n</ADDITIONAL_METADATA>"},
+				{Role: "assistant", Content: "Here is how join reordering works."},
+				{Role: "user", Content: "<USER_REQUEST>\nCompare hash aggregation spilling strategies across vector engines.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-25T10:05:00+08:00.\n</ADDITIONAL_METADATA>"},
+			},
+			want: 0,
+		},
+		{
+			name: "identical Antigravity USER_REQUEST envelopes still count as duplicates",
+			msgs: []HeuristicMessage{
+				{Role: "user", Content: "<USER_REQUEST>\nPlease fix the failing parser tests and keep the diff minimal.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-25T10:00:00+08:00.\n</ADDITIONAL_METADATA>"},
+				{Role: "assistant", Content: "Working on it."},
+				{Role: "user", Content: "<USER_REQUEST>\nPlease fix the failing parser tests and keep the diff minimal.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-25T10:05:00+08:00.\n</ADDITIONAL_METADATA>"},
+			},
+			want: 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -438,6 +456,26 @@ func TestAnalyzeHeuristics_CodeContext(t *testing.T) {
 						Category:  "Bash",
 						ToolName:  "Bash",
 						InputJSON: `{"command":"go test ./internal/signals"}`,
+					},
+				},
+			},
+			want: 0,
+		},
+		{
+			name: "Antigravity CommandLine is context",
+			in: HeuristicInput{
+				Messages: []HeuristicMessage{
+					{
+						Role: "user",
+						Content: "Fix the backend test failure in " +
+							"the codebase.",
+					},
+				},
+				ToolRows: []ToolCallRow{
+					{
+						Category:  "Bash",
+						ToolName:  "run_command",
+						InputJSON: `{"CommandLine":"rg -n IsFailure internal/signals"}`,
 					},
 				},
 			},

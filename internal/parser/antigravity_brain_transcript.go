@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -155,7 +156,7 @@ type antigravityBrainTranscriptEntry struct {
 // ordered by step_index. A line that is not an object, or that carries no
 // step fields at all, is skipped; the rest of the file still reads.
 func readAntigravityBrainTranscript(
-	path string,
+	ctx context.Context, path string,
 ) ([]antigravityBrainTranscriptEntry, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -192,7 +193,7 @@ func readAntigravityBrainTranscript(
 			status:    parsed.Get("status").Str,
 			content:   parsed.Get("content").Str,
 			thinking:  parsed.Get("thinking").Str,
-			toolCalls: antigravityBrainToolCalls(parsed.Get("tool_calls")),
+			toolCalls: antigravityBrainToolCalls(ctx, parsed.Get("tool_calls")),
 		}
 		if entry.source == "" && entry.stepType == "" {
 			continue
@@ -213,7 +214,7 @@ func readAntigravityBrainTranscript(
 // antigravityBrainToolCalls reads the tool_calls array of one step. Arguments
 // are kept as the raw JSON object the transcript carried, which is what the
 // rest of the pipeline stores for a tool call's input.
-func antigravityBrainToolCalls(calls gjson.Result) []ParsedToolCall {
+func antigravityBrainToolCalls(ctx context.Context, calls gjson.Result) []ParsedToolCall {
 	if !calls.IsArray() {
 		return nil
 	}
@@ -223,10 +224,12 @@ func antigravityBrainToolCalls(calls gjson.Result) []ParsedToolCall {
 		if name == "" {
 			continue
 		}
+		inputJSON := call.Get("args").Raw
 		out = append(out, ParsedToolCall{
 			ToolName:  name,
 			Category:  NormalizeToolCategory(name),
-			InputJSON: call.Get("args").Raw,
+			InputJSON: inputJSON,
+			SkillName: inferToolSkillName(ctx, name, inputJSON),
 		})
 	}
 	return out
@@ -305,13 +308,34 @@ func isAntigravityTimingLine(line string) bool {
 // collectAntigravityBrainTranscriptSteps reads the transcript at path and
 // renders its steps.
 func collectAntigravityBrainTranscriptSteps(
-	path string,
+	ctx context.Context, path string,
 ) ([]antigravityBrainTranscriptStep, error) {
-	entries, err := readAntigravityBrainTranscript(path)
+	entries, err := readAntigravityBrainTranscript(ctx, path)
 	if err != nil {
 		return nil, err
 	}
 	return renderAntigravityBrainTranscriptSteps(entries), nil
+}
+
+// antigravityBrainToolResultStatus maps a brain transcript step status string
+// ("DONE", "ERROR", "INVALID", "CANCELED", ...) and Bash non-zero exit header
+// onto the normalized ParsedToolResult status.
+func antigravityBrainToolResultStatus(status, category, output string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "ERROR", "INVALID", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_INVALID":
+		return "errored"
+	case "CANCELED", "CANCELLED", "INTERRUPTED", "CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_INTERRUPTED":
+		return "cancelled"
+	case "DONE", "CLEARED", "CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_CLEARED":
+		if category == "Bash" && isAntigravityNonZeroExit(output) {
+			return "errored"
+		}
+		return "completed"
+	}
+	if category == "Bash" && isAntigravityNonZeroExit(output) {
+		return "errored"
+	}
+	return ""
 }
 
 // renderAntigravityBrainTranscriptSteps renders one step-indexed message per
@@ -323,15 +347,19 @@ func renderAntigravityBrainTranscriptSteps(
 	entries []antigravityBrainTranscriptEntry,
 ) []antigravityBrainTranscriptStep {
 	steps := make([]antigravityBrainTranscriptStep, 0, len(entries))
-	// pending holds the IDs of the latest planner step's calls that have no
-	// output yet.
-	var pending []string
+	// pending holds the IDs and categories of the latest planner step's calls
+	// that have no output yet.
+	type pendingCall struct {
+		id       string
+		category string
+	}
+	var pending []pendingCall
 	for _, entry := range entries {
 		stepIndex := int(entry.stepIndex)
 		if isAntigravityBrainToolOutput(entry) && len(pending) > 0 {
 			// The transcript names no call IDs; outputs follow their calls
 			// in call order.
-			id := pending[0]
+			call := pending[0]
 			pending = pending[1:]
 			output := antigravityToolOutputText(entry.content)
 			raw, _ := json.Marshal(output)
@@ -343,9 +371,11 @@ func renderAntigravityBrainTranscriptSteps(
 					SourceType:    entry.stepType,
 					SourceSubtype: entry.status,
 					ToolResults: []ParsedToolResult{{
-						ToolUseID:     id,
+						ToolUseID:     call.id,
+						Source:        "tool_result",
 						ContentRaw:    string(raw),
 						ContentLength: len(output),
+						Status:        antigravityBrainToolResultStatus(entry.status, call.category, output),
 					}},
 				},
 			})
@@ -361,7 +391,10 @@ func renderAntigravityBrainTranscriptSteps(
 				toolCalls[i].ToolUseID = fmt.Sprintf(
 					"agy-brain-%d-%d", stepIndex, i,
 				)
-				pending = append(pending, toolCalls[i].ToolUseID)
+				pending = append(pending, pendingCall{
+					id:       toolCalls[i].ToolUseID,
+					category: toolCalls[i].Category,
+				})
 			}
 		} else if isAntigravityBrainToolOutput(entry) {
 			content = antigravityToolOutputText(content)
@@ -406,8 +439,8 @@ func renderAntigravityBrainTranscriptSteps(
 // collectAntigravityBrainTranscriptMessages renders one message per logged
 // step, in step order. Ordinals are assigned by the caller's own ordering
 // pass when the messages join a database session.
-func collectAntigravityBrainTranscriptMessages(path string) ([]ParsedMessage, error) {
-	steps, err := collectAntigravityBrainTranscriptSteps(path)
+func collectAntigravityBrainTranscriptMessages(ctx context.Context, path string) ([]ParsedMessage, error) {
+	steps, err := collectAntigravityBrainTranscriptSteps(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -422,17 +455,18 @@ func collectAntigravityBrainTranscriptMessages(path string) ([]ParsedMessage, er
 // session in its own right, which is the case for every conversation whose
 // own stream is encrypted and has no database beside it.
 func parseAntigravityBrainTranscriptSession(
-	path, id, project, machine string,
+	ctx context.Context, path, id, project, machine string,
 ) (*ParsedSession, []ParsedMessage, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat %s: %w", path, err)
 	}
-	messages, err := collectAntigravityBrainTranscriptMessages(path)
+	messages, err := collectAntigravityBrainTranscriptMessages(ctx, path)
 	if err != nil {
 		return nil, nil, err
 	}
 	for i := range messages {
+		normalizeAntigravityCLIUserMessage(&messages[i], nil)
 		messages[i].Ordinal = i
 	}
 
@@ -509,15 +543,18 @@ func fillAntigravityDBStepsFromBrain(
 		}
 		msg := &step.msg
 		switch {
-		case len(msg.ToolResults) == 1 && msg.ToolResults[0].ContentLength == 0 && isAntigravityBrainToolOutput(entry):
+		case len(msg.ToolResults) == 1 && isAntigravityBrainToolOutput(entry):
 			output := antigravityToolOutputText(entry.content)
-			if output == "" {
-				continue
+			if msg.ToolResults[0].ContentLength == 0 && output != "" {
+				raw, err := json.Marshal(output)
+				if err == nil {
+					msg.ToolResults[0].ContentRaw = string(raw)
+					msg.ToolResults[0].ContentLength = len(output)
+				}
 			}
-			raw, err := json.Marshal(output)
-			if err == nil {
-				msg.ToolResults[0].ContentRaw = string(raw)
-				msg.ToolResults[0].ContentLength = len(output)
+			if st := antigravityBrainToolResultStatus(entry.status, step.ranCall.Category, output); st != "" &&
+				(msg.ToolResults[0].Status == "" || (msg.ToolResults[0].ContentLength > 0 && (st == "errored" || st == "cancelled"))) {
+				msg.ToolResults[0].Status = st
 			}
 		case msg.Role == RoleAssistant && msg.ThinkingText == "" && entry.thinking != "":
 			msg.ThinkingText = entry.thinking

@@ -1712,8 +1712,11 @@ func TestPricingResolverResolvesGeminiDisplayNames(t *testing.T) {
 		}{
 			{"Gemini 4 Neon (High)", nov, "google/gemini-4-neon", "3", "15", "0.15"},
 			{"Gemini 4 Neon", nov, "google/gemini-4-neon", "3", "15", "0.15"},
+			{"Gemini Neon (XHigh)", nov, "google/gemini-4-neon", "3", "15", "0.15"},
+			{"gemini-neon", nov, "google/gemini-4-neon", "3", "15", "0.15"},
 			{"Gemini 4 Argon (High)", nov, "google/gemini-4-argon", "2", "10", "0.1"},
 			{"Gemini 4 Argon (High)", dec, "google/gemini-4-argon", "4", "20", "0.2"},
+			{"Gemini Argon (High)", dec, "google/gemini-4-argon", "4", "20", "0.2"},
 			{"Gemini 3.5 Flash (High)", nov, "google/gemini-3.5-flash", "1.5", "6", "0.15"},
 		}
 		for _, tt := range tests {
@@ -1728,7 +1731,7 @@ func TestPricingResolverResolvesGeminiDisplayNames(t *testing.T) {
 	})
 
 	t.Run("untimestamped display name resolves via fixed Gemini 4 flat fallback", func(t *testing.T) {
-		for _, model := range []string{"Gemini 4 Neon (High)", "gemini-4-neon"} {
+		for _, model := range []string{"Gemini 4 Neon (High)", "gemini-4-neon", "Gemini Neon (XHigh)", "gemini-neon"} {
 			priced, lookup := resolver.ResolveAt(model, model, time.Time{})
 			require.True(t, lookup.OK, "%s should resolve", model)
 			assert.Equal(t, model, priced)

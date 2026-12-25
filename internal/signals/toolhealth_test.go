@@ -261,6 +261,24 @@ func TestIsFailure_EventStatus(t *testing.T) {
 			"FAILED",
 			false,
 		},
+		{
+			"completed with Antigravity non-zero exit header is failure",
+			"completed",
+			"Command exited with code 1.\n\nCommand output:\nFAIL",
+			true,
+		},
+		{
+			"completed with Antigravity exit 0 stays non-failure even when stdout mentions non-zero exit",
+			"completed",
+			"Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.",
+			false,
+		},
+		{
+			"empty status with Antigravity non-zero exit header is failure",
+			"",
+			"Command exited with code 2.\n\nCommand output:\nbuild error",
+			true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -286,6 +304,18 @@ func TestConsecutiveFailureMax(t *testing.T) {
 	got := ComputeToolHealth(calls)
 	assert.Equal(t, 3, got.ConsecutiveFailureMax)
 	assert.Equal(t, 4, got.FailureSignalCount)
+}
+
+func TestEditChurnFilesSupportsAntigravityCapitalizedPath(t *testing.T) {
+	calls := []ToolCallRow{
+		{Category: "Edit", ToolName: "edit_file", MessageOrdinal: 1, CallIndex: 0, InputJSON: `{"Path":"/repo/app.go"}`},
+		{Category: "Edit", ToolName: "edit_file", MessageOrdinal: 3, CallIndex: 0, InputJSON: `{"Path":"/repo/app.go"}`},
+		{Category: "Edit", ToolName: "edit_file", MessageOrdinal: 5, CallIndex: 0, InputJSON: `{"Path":"/repo/app.go"}`},
+	}
+	churn := EditChurnFiles(calls)
+	require.Len(t, churn, 1)
+	assert.Equal(t, "/repo/app.go", churn[0].FilePath)
+	assert.Equal(t, 3, churn[0].Count)
 }
 
 func TestRetryCount(t *testing.T) {

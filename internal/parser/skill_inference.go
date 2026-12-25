@@ -22,7 +22,10 @@ const maxSkillFrontmatterSize = 64 << 10
 var (
 	skillNameByPath sync.Map
 	skillPathRE     = regexp.MustCompile(`(?:"([^"]*[/\\]SKILL\.md)"|'([^']*[/\\]SKILL\.md)'|(\S*[/\\]SKILL\.md)|(?:^|[\s"'])(SKILL\.md))`)
-	shellSegmentRE  = regexp.MustCompile(`\s*(?:&&|\|\||;|&|\|)\s*`)
+	shellSegmentRE  = regexp.MustCompile(`[ \t]*(?:&&|\|\||;|&|\||\r?\n)[ \t]*`)
+	// codexCodeModeExecRE locates tools.exec_command( / tools.shell_command(
+	// call sites inside Codex Code-Mode JS `exec` tool inputs.
+	codexCodeModeExecRE = regexp.MustCompile(`\btools\.(?:exec_command|shell_command)\s*\(\s*\{`)
 )
 
 // searchValueFlags lists grep/rg flags (short and long) that consume
@@ -63,6 +66,9 @@ func inferCodexSkillName(ctx context.Context, toolName, inputJSON string) string
 // hint when present, otherwise against fallbackBaseDir (typically
 // the session working directory from session_meta).
 func inferCodexSkillNameWithBase(ctx context.Context, toolName, inputJSON, fallbackBaseDir string) string {
+	if strings.EqualFold(strings.TrimSpace(toolName), "exec") {
+		return inferCodexCodeModeSkillName(ctx, inputJSON, fallbackBaseDir)
+	}
 	if !isCodexShellTool(toolName) {
 		return ""
 	}
@@ -80,6 +86,197 @@ func inferCodexSkillNameWithBase(ctx context.Context, toolName, inputJSON, fallb
 		}
 	}
 	return ""
+}
+
+// inferCodexCodeModeSkillName extracts skill reads from Codex Code-Mode `exec`
+// JavaScript tool inputs that invoke tools.exec_command({cmd: ..., workdir: ...})
+// or tools.shell_command({command: ..., workdir: ...}). Extracted shell
+// commands go through the standard skillPathsFromCommand + skillNameFromPath
+// pipeline so write/discovery guards and protected-path checks stay uniform.
+func inferCodexCodeModeSkillName(ctx context.Context, input, fallbackBaseDir string) string {
+	if !strings.Contains(input, "SKILL.md") {
+		return ""
+	}
+	matches := codexCodeModeExecRE.FindAllStringIndex(input, -1)
+	for _, loc := range matches {
+		obj := extractJSObjectBody(input, loc[1]-1)
+		if !strings.Contains(obj, "SKILL.md") {
+			continue
+		}
+		cmd := extractJSObjectStringField(obj, "cmd", "command")
+		if !strings.Contains(cmd, "SKILL.md") {
+			continue
+		}
+		baseDir := extractJSObjectStringField(obj, "workdir", "cwd", "working_directory")
+		if baseDir == "" {
+			baseDir = fallbackBaseDir
+		}
+		for _, path := range skillPathsFromCommand(cmd) {
+			if name := skillNameFromPath(ctx, path, baseDir); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// extractJSObjectBody returns the slice starting at the '{' at start through
+// its matching '}' (skipping quoted string literals), or the remaining slice if
+// the object is truncated.
+func extractJSObjectBody(s string, start int) string {
+	depth := 0
+	var quote byte
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			quote = c
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
+			}
+		}
+	}
+	return s[start:]
+}
+
+// extractJSObjectStringField finds the first top-level property in a JS object
+// literal matching one of keys whose value is a string literal, and returns the
+// unescaped string value.
+func extractJSObjectStringField(obj string, keys ...string) string {
+	if len(obj) < 2 || obj[0] != '{' {
+		return ""
+	}
+	want := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		want[k] = struct{}{}
+	}
+	i := 1
+	depth := 0
+	for i < len(obj) {
+		for i < len(obj) && (obj[i] == ' ' || obj[i] == '\t' || obj[i] == '\n' || obj[i] == '\r' || obj[i] == ',') {
+			i++
+		}
+		if i >= len(obj) || obj[i] == '}' {
+			break
+		}
+		var prop string
+		if obj[i] == '"' || obj[i] == '\'' {
+			var ok bool
+			prop, i, ok = readJSStringLiteral(obj, i)
+			if !ok {
+				return ""
+			}
+		} else {
+			start := i
+			for i < len(obj) && (obj[i] == '_' || obj[i] == '$' ||
+				(obj[i] >= 'a' && obj[i] <= 'z') ||
+				(obj[i] >= 'A' && obj[i] <= 'Z') ||
+				(obj[i] >= '0' && obj[i] <= '9')) {
+				i++
+			}
+			prop = obj[start:i]
+		}
+		for i < len(obj) && (obj[i] == ' ' || obj[i] == '\t' || obj[i] == '\n' || obj[i] == '\r') {
+			i++
+		}
+		if i >= len(obj) || obj[i] != ':' {
+			// Skip unexpected token until next comma or brace.
+			i++
+			continue
+		}
+		i++ // consume ':'
+		for i < len(obj) && (obj[i] == ' ' || obj[i] == '\t' || obj[i] == '\n' || obj[i] == '\r') {
+			i++
+		}
+		if i >= len(obj) {
+			break
+		}
+		if obj[i] == '"' || obj[i] == '\'' || obj[i] == '`' {
+			val, next, ok := readJSStringLiteral(obj, i)
+			if !ok {
+				return ""
+			}
+			i = next
+			if depth == 0 {
+				if _, match := want[prop]; match && strings.TrimSpace(val) != "" {
+					return strings.TrimSpace(val)
+				}
+			}
+			continue
+		}
+		// Skip non-string value up to next top-level comma or closing brace.
+		valDepth := 0
+		for i < len(obj) {
+			c := obj[i]
+			if c == '"' || c == '\'' || c == '`' {
+				_, next, ok := readJSStringLiteral(obj, i)
+				if !ok {
+					return ""
+				}
+				i = next
+				continue
+			}
+			if c == '{' || c == '[' || c == '(' {
+				valDepth++
+			} else if c == '}' || c == ']' || c == ')' {
+				if valDepth == 0 {
+					break
+				}
+				valDepth--
+			} else if c == ',' && valDepth == 0 {
+				break
+			}
+			i++
+		}
+	}
+	return ""
+}
+
+func readJSStringLiteral(s string, start int) (string, int, bool) {
+	if start >= len(s) {
+		return "", start, false
+	}
+	quote := s[start]
+	var b strings.Builder
+	for i := start + 1; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) {
+			i++
+			switch s[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case '\\', '"', '\'', '`':
+				b.WriteByte(s[i])
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(s[i])
+			}
+			continue
+		}
+		if c == quote {
+			return b.String(), i + 1, true
+		}
+		b.WriteByte(c)
+	}
+	return "", len(s), false
 }
 
 // skillPathsFromCommand extracts candidate SKILL.md paths from a shell
@@ -318,7 +515,7 @@ func isCursorSkillReadTool(toolName string) bool {
 
 func isCodexShellTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "exec_command", "shell_command", "shell", "bash":
+	case "exec_command", "shell_command", "shell", "bash", "run_command":
 		return true
 	default:
 		return false
@@ -332,7 +529,7 @@ func skillCommandFromInput(inputJSON string) string {
 	}
 	if gjson.Valid(trimmed) {
 		g := gjson.Parse(trimmed)
-		for _, key := range []string{"cmd", "command", "script"} {
+		for _, key := range []string{"cmd", "command", "CommandLine", "script"} {
 			if s := strings.TrimSpace(g.Get(key).Str); s != "" {
 				return s
 			}

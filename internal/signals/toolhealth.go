@@ -49,6 +49,9 @@ var (
 	exitStatusRe = regexp.MustCompile(
 		`exit (?:status|code) ([1-9]\d*)`,
 	)
+	agyNonZeroExitRe = regexp.MustCompile(
+		`^Command exited with code ([1-9]\d*)\.$`,
+	)
 )
 
 // ComputeToolHealth computes health signals from an ordered slice
@@ -72,9 +75,11 @@ func IsFailure(c ToolCallRow) bool {
 			c.EventStatus == "cancelled" || c.EventStatus == "error" || c.EventStatus == "denied" {
 			return true
 		}
-		// Historical Codex Code-Mode outputs stored EventStatus="completed" before
-		// the parser inferred status="errored" for "Script failed" envelopes.
-		if c.Category == "Bash" && c.EventStatus == "completed" && isCodexScriptFailure(c.ResultContent) {
+		// Historical Codex Code-Mode outputs and Antigravity run_command outputs
+		// stored EventStatus="completed" before the parsers inferred
+		// status="errored" for "Script failed" and non-zero exit envelopes.
+		if c.Category == "Bash" && c.EventStatus == "completed" &&
+			(isCodexScriptFailure(c.ResultContent) || isAntigravityNonZeroExitEnvelope(c.ResultContent)) {
 			return true
 		}
 		return false
@@ -101,6 +106,9 @@ func isBashFailure(content string) bool {
 		return false
 	}
 	if isCodexScriptFailure(content) {
+		return true
+	}
+	if isAntigravityNonZeroExitEnvelope(content) {
 		return true
 	}
 	if strings.Contains(content, "command not found") {
@@ -144,6 +152,27 @@ func isSuccessfulBashEnvelope(content string) bool {
 	}
 	for line := range strings.SplitSeq(header, "\n") {
 		if strings.TrimSpace(line) == "Command exited with code 0." {
+			return true
+		}
+	}
+	return false
+}
+
+// isAntigravityNonZeroExitEnvelope detects Antigravity's harness-authored
+// header reporting a non-zero exit code ("Command exited with code N.").
+// Only header lines before "\nCommand output:" (capped at 1024 bytes) are
+// inspected so stdout lines mentioning an exit code cannot trigger false
+// positives.
+func isAntigravityNonZeroExitEnvelope(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	header := trimmed
+	if idx := strings.Index(header, "\nCommand output:"); idx >= 0 {
+		header = header[:idx]
+	} else if len(header) > 1024 {
+		header = header[:1024]
+	}
+	for line := range strings.SplitSeq(header, "\n") {
+		if agyNonZeroExitRe.MatchString(strings.TrimSpace(line)) {
 			return true
 		}
 	}

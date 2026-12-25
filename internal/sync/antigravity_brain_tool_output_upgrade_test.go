@@ -106,3 +106,102 @@ func TestAntigravityBrainToolOutputUpgradeReparsesInPlace(t *testing.T) {
 		})
 	}
 }
+
+// TestAntigravityAndCodexUpgrade200ReparsesInPlace verifies that version 200
+// reparses Antigravity and Codex-family sources in place, populating
+// Antigravity tool result status and file paths while preserving source and
+// session identities.
+func TestAntigravityAndCodexUpgrade200ReparsesInPlace(t *testing.T) {
+	t.Parallel()
+	scope := db.ScopedDataVersionProviders(199, 200)
+	require.ElementsMatch(t, []parser.AgentType{
+		parser.AgentAntigravity,
+		parser.AgentAntigravityCLI,
+		parser.AgentCodex,
+		parser.AgentTraeX,
+		parser.AgentAugureCode,
+		parser.AgentInterpreter,
+	}, scope)
+
+	const (
+		id       = "dddddddd-eeee-ffff-0000-111111111111"
+		previous = 199
+	)
+	corpus := filepath.Join(
+		"..", "parser", "testdata", "data-version-corpus", "antigravity-cli",
+	)
+	dbBytes, err := os.ReadFile(filepath.Join(corpus, "conversations", id+".db"))
+	require.NoError(t, err)
+	transcriptRel := filepath.Join(
+		"brain", id, ".system_generated", "logs", "transcript.jsonl",
+	)
+	transcriptBytes, err := os.ReadFile(filepath.Join(corpus, transcriptRel))
+	require.NoError(t, err)
+
+	root := t.TempDir()
+	source := filepath.Join(root, "conversations", id+".db")
+	require.NoError(t, os.MkdirAll(filepath.Dir(source), 0o755))
+	require.NoError(t, os.WriteFile(source, dbBytes, 0o600))
+	transcript := filepath.Join(root, transcriptRel)
+	require.NoError(t, os.MkdirAll(filepath.Dir(transcript), 0o755))
+	require.NoError(t, os.WriteFile(transcript, transcriptBytes, 0o600))
+
+	sessionID := string(parser.AgentAntigravityCLI) + ":" + id
+	archivePath := filepath.Join(t.TempDir(), "archive.db")
+	database, err := db.OpenIsolated(t.Context(), archivePath)
+	require.NoError(t, err)
+	cfg := sync.EngineConfig{
+		AgentDirs: map[parser.AgentType][]string{parser.AgentAntigravityCLI: {root}},
+		Machine:   "local",
+	}
+	engine := sync.NewEngine(t.Context(), database, cfg)
+	require.Equal(t, 1, engine.SyncAll(t.Context(), nil).Synced)
+	engine.Close()
+	require.NoError(t, database.Close())
+
+	// Simulate version 199 rows before tool result events and capitalized Path
+	// file_path extraction were populated.
+	archive, err := sql.Open("sqlite3", archivePath)
+	require.NoError(t, err)
+	_, err = archive.ExecContext(t.Context(),
+		`DELETE FROM tool_result_events WHERE session_id = ?`, sessionID)
+	require.NoError(t, err)
+	_, err = archive.ExecContext(t.Context(),
+		`UPDATE tool_calls SET file_path = '' WHERE session_id = ?`, sessionID)
+	require.NoError(t, err)
+	_, err = archive.ExecContext(t.Context(),
+		`UPDATE sessions SET data_version = ? WHERE id = ?`, previous, sessionID)
+	require.NoError(t, err)
+	_, err = archive.ExecContext(t.Context(), `PRAGMA user_version = 199`)
+	require.NoError(t, err)
+	require.NoError(t, archive.Close())
+
+	_, fullRebuild, _, err := db.ArchiveResyncState(t.Context(), archivePath)
+	require.NoError(t, err)
+	assert.False(t, fullRebuild, "version 200 must reparse Antigravity in place")
+
+	reopened, err := db.OpenIsolated(t.Context(), archivePath)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+	upgraded := sync.NewEngine(t.Context(), reopened, cfg)
+	t.Cleanup(upgraded.Close)
+	require.Equal(t, 1, upgraded.SyncAll(t.Context(), nil).Synced)
+
+	assert.Equal(t, source, reopened.GetSessionFilePath(t.Context(), sessionID))
+	statuses := map[string]string{}
+	filePaths := map[string]string{}
+	for _, msg := range fetchMessages(t, reopened, sessionID) {
+		for _, call := range msg.ToolCalls {
+			filePaths[call.ToolUseID] = call.FilePath
+			for _, ev := range call.ResultEvents {
+				if ev.Source == "tool_result" && ev.Status != "" {
+					statuses[call.ToolUseID] = ev.Status
+				}
+			}
+		}
+	}
+	assert.Equal(t, "/w/a.txt", filePaths["call_a"])
+	assert.Equal(t, "/w/b.txt", filePaths["call_b"])
+	assert.Equal(t, "completed", statuses["call_a"])
+	assert.Equal(t, "completed", statuses["call_b"])
+}

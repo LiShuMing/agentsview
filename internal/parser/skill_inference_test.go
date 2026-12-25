@@ -798,6 +798,88 @@ func TestSkillNameFromFrontmatterBoundsReadSize(t *testing.T) {
 	assert.Equal(t, "huge", skillNameFromPath(t.Context(), path, ""))
 }
 
+func TestInferSkillNameAntigravityAndCodexCodeMode(t *testing.T) {
+	skillPath := writeTestSkill(t, "sql-insight", "sql-insight")
+	skillDir := filepath.Dir(skillPath)
+
+	tests := []struct {
+		name     string
+		toolName string
+		input    string
+		baseDir  string
+		want     string
+	}{
+		{
+			name:     "antigravity read_file capitalized Path",
+			toolName: "read_file",
+			input:    `{"EndLine":100,"Path":` + quoteJSON(t, skillPath) + `,"StartLine":1}`,
+			want:     "sql-insight",
+		},
+		{
+			name:     "antigravity run_command CommandLine",
+			toolName: "run_command",
+			input:    `{"CommandLine":` + quoteJSON(t, "sed -n '1,120p' "+skillPath) + `}`,
+			want:     "sql-insight",
+		},
+		{
+			name:     "antigravity run_command multiline second line read",
+			toolName: "run_command",
+			input:    `{"CommandLine":` + quoteJSON(t, "echo start\ncat "+skillPath) + `}`,
+			want:     "sql-insight",
+		},
+		{
+			name:     "codex code-mode exec tools.exec_command absolute path",
+			toolName: "exec",
+			input:    `const r = await tools.exec_command({cmd:` + quoteJSON(t, "sed -n '1,240p' "+skillPath) + `,"workdir":"/tmp"});`,
+			want:     "sql-insight",
+		},
+		{
+			name:     "codex code-mode exec Promise.allSettled relative SKILL.md with workdir",
+			toolName: "exec",
+			input: `(await Promise.allSettled([
+tools.exec_command({"cmd":"ls -la","workdir":"/tmp"}),
+tools.exec_command({"cmd":"sed -n '1,260p' SKILL.md && sed -n '261,520p' SKILL.md","workdir":` + quoteJSON(t, skillDir) + `})
+]))`,
+			want: "sql-insight",
+		},
+		{
+			name:     "codex code-mode exec ignores write command",
+			toolName: "exec",
+			input:    `await tools.exec_command({cmd:` + quoteJSON(t, "sed -i 's/a/b/' "+skillPath) + `});`,
+			want:     "",
+		},
+		{
+			name:     "codex code-mode exec ignores unrelated SKILL.md mention",
+			toolName: "exec",
+			input:    `const note = "read ` + skillPath + `"; console.log(note);`,
+			want:     "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got string
+			if tt.toolName == "exec" {
+				got = inferCodexSkillNameWithBase(t.Context(), tt.toolName, tt.input, tt.baseDir)
+			} else {
+				got = inferToolSkillName(t.Context(), tt.toolName, tt.input)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	// Remote/hosted parses must stay lexical and never read local frontmatter.
+	remotePath := writeTestSkill(t, "folder-name", "local-only-name")
+	assert.Equal(t, "folder-name",
+		inferCodexSkillNameWithBase(
+			WithoutFilesystemProjectDiscovery(t.Context()),
+			"exec",
+			`await tools.exec_command({cmd:`+quoteJSON(t, "cat "+remotePath)+`});`,
+			"",
+		),
+	)
+}
+
 func writeTestSkill(t *testing.T, folder, name string) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "skills", folder)

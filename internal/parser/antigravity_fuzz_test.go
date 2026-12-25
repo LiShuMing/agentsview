@@ -242,7 +242,7 @@ func FuzzDecodeAntigravityStep(f *testing.F) {
 	windowMin := time.Unix(946_684_801, 0)
 	windowMax := time.Unix(4_102_444_800, 0)
 	f.Fuzz(func(t *testing.T, idx, stepType int, payload []byte) {
-		msg, ok := decodeAntigravityStep(idx, stepType, payload)
+		msg, ok := decodeAntigravityStep(t.Context(), idx, stepType, payload)
 		if !ok {
 			return
 		}

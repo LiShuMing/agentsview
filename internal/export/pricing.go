@@ -631,9 +631,9 @@ type genAICandidate struct {
 	priced   string
 }
 
-// genAICandidates is a fixed array (five aliases, two candidates each) to stay off the heap.
+// genAICandidates is a fixed array (six aliases, two candidates each) to stay off the heap.
 type genAICandidates struct {
-	items [10]genAICandidate
+	items [12]genAICandidate
 	count int
 }
 
@@ -645,7 +645,7 @@ func genAICandidatesFor(
 		lookup string
 		priced string
 	}
-	var aliasStorage [5]modelAlias
+	var aliasStorage [6]modelAlias
 	models := append(aliasStorage[:0],
 		modelAlias{lookup: reportedModel, priced: reportedModel})
 	if canonicalModel != "" && canonicalModel != reportedModel {
@@ -674,9 +674,18 @@ func genAICandidatesFor(
 			priced: pricedModel,
 		})
 	}
+	fixedAlias := pricingpkg.FixedCanonicalModel(displaySlug)
+	if fixedAlias != "" && fixedAlias != reportedModel &&
+		fixedAlias != canonicalModel && fixedAlias != baseModel &&
+		fixedAlias != displaySlug {
+		models = append(models, modelAlias{
+			lookup: fixedAlias,
+			priced: pricedModel,
+		})
+	}
 	if fallbackModel != "" && fallbackModel != reportedModel &&
 		fallbackModel != canonicalModel && fallbackModel != baseModel &&
-		fallbackModel != displaySlug {
+		fallbackModel != displaySlug && fallbackModel != fixedAlias {
 		models = append(models, modelAlias{
 			lookup: fallbackModel,
 			priced: pricedModel,

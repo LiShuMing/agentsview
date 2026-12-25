@@ -86,7 +86,7 @@ func (p *antigravityProvider) parseSession(ctx context.Context,
 		// A conversation with no database of its own: the brain's
 		// plaintext transcript is the session. It carries no token usage.
 		sess, msgs, err := parseAntigravityBrainTranscriptSession(
-			path, id, project, machine,
+			ctx, path, id, project, machine,
 		)
 		return sess, msgs, nil, err
 	}
@@ -125,7 +125,7 @@ func (p *antigravityProvider) parseSession(ctx context.Context,
 	// matters only when the transcript must stand in for the database, so it
 	// is held until then.
 	brainPath := antigravityBrainTranscriptPath(root, id)
-	brainEntries, brainErr := readAntigravityBrainTranscript(brainPath)
+	brainEntries, brainErr := readAntigravityBrainTranscript(ctx, brainPath)
 	if os.IsNotExist(brainErr) {
 		brainErr = nil
 	}
@@ -153,7 +153,7 @@ func (p *antigravityProvider) parseSession(ctx context.Context,
 	// every database step. A sidecar can lag behind a live session.
 	sidecarPath := strings.TrimSuffix(path, ".db") + ".trajectory.json"
 	tRes, tErr := parseAntigravityCLITrajectory(
-		sidecarPath, dbResult.executors,
+		ctx, sidecarPath, dbResult.executors,
 	)
 	sidecarOK := tErr == nil &&
 		hasDisplayableAntigravityCLITrajectoryMessage(tRes.messages)
@@ -189,6 +189,10 @@ func (p *antigravityProvider) parseSession(ctx context.Context,
 		for _, step := range renderAntigravityBrainTranscriptSteps(brainEntries) {
 			messages = append(messages, step.msg)
 		}
+	}
+
+	for i := range messages {
+		normalizeAntigravityCLIUserMessage(&messages[i], nil)
 	}
 
 	sort.SliceStable(messages, func(i, j int) bool {
@@ -337,6 +341,7 @@ const (
 type antigravityStep struct {
 	idx       int
 	kind      antigravityStepKind
+	status    int
 	fields    []agProtoField
 	timestamp time.Time
 }
@@ -353,13 +358,22 @@ func newAntigravityStep(
 	}
 
 	kind := antigravityStepKindFromProto(fields, stepType)
+	status := antigravityStepStatusFromProto(fields)
 
 	return antigravityStep{
 		idx:       idx,
 		kind:      kind,
+		status:    status,
 		fields:    fields,
 		timestamp: antigravityStepCreatedAt(fields),
 	}, true
+}
+
+func antigravityStepStatusFromProto(fields []agProtoField) int {
+	if f, ok := agProtoFind(fields, agStepStatusField); ok && f.Wire == pbWireVarint {
+		return int(f.Varint)
+	}
+	return 0
 }
 
 func antigravityStepKindFromProto(
@@ -408,8 +422,8 @@ func loadAntigravityStepsWithRawCount(ctx context.Context,
 		if parsed {
 			kind = parsedStep.kind
 			createdAt = parsedStep.timestamp
-			msg, decoded = decodeAntigravityParsedStep(parsedStep)
-			ranCall = antigravityStepRanCall(parsedStep.fields)
+			msg, decoded = decodeAntigravityParsedStep(ctx, parsedStep)
+			ranCall = antigravityStepRanCall(ctx, parsedStep.fields)
 		}
 		stepPositions[idx] = len(steps)
 		steps = append(steps, antigravityLoadedStep{
@@ -543,7 +557,7 @@ func antigravityToolHeaders(calls []ParsedToolCall) string {
 
 // antigravityStepRanCall returns the call a tool step ran, from its
 // metadata.tool_call. The ID is set even when the call has no name.
-func antigravityStepRanCall(fields []agProtoField) ParsedToolCall {
+func antigravityStepRanCall(ctx context.Context, fields []agProtoField) ParsedToolCall {
 	metadata, ok := agProtoFind(fields, agStepMetadataField)
 	if !ok {
 		return ParsedToolCall{}
@@ -553,11 +567,13 @@ func antigravityStepRanCall(fields []agProtoField) ParsedToolCall {
 		return ParsedToolCall{}
 	}
 	name := agProtoNestedString(call, agChatToolCallNameField)
+	inputJSON := agProtoNestedString(call, agChatToolCallArgumentsField)
 	return ParsedToolCall{
 		ToolUseID: agProtoNestedString(call, agChatToolCallIDField),
 		ToolName:  name,
 		Category:  NormalizeToolCategory(name),
-		InputJSON: agProtoNestedString(call, agChatToolCallArgumentsField),
+		InputJSON: inputJSON,
+		SkillName: inferToolSkillName(ctx, name, inputJSON),
 	}
 }
 
@@ -1321,6 +1337,7 @@ func isPlausibleModelName(s string) bool {
 // produce no message, rather than text guessed from the payload.
 const (
 	agStepTypeField            = 1
+	agStepStatusField          = 4
 	agStepMetadataField        = 5
 	agStepUserInputField       = 19
 	agStepPlannerResponseField = 20
@@ -1329,6 +1346,14 @@ const (
 	agStepErrorField           = 31
 	agStepSystemMessageField   = 114
 	agStepGenericField         = 140
+
+	// CortexStepStatus enum values from the Antigravity CLI protobuf descriptors.
+	agStepStatusDone        = 3
+	agStepStatusInvalid     = 4
+	agStepStatusCleared     = 5
+	agStepStatusCanceled    = 6
+	agStepStatusError       = 7
+	agStepStatusInterrupted = 12
 
 	agStepMetadataCreatedAtField = 1
 	agStepMetadataToolCallField  = 4
@@ -1371,13 +1396,13 @@ const (
 
 // decodeAntigravityStep decodes one step's payload into a message.
 func decodeAntigravityStep(
-	idx, stepType int, payload []byte,
+	ctx context.Context, idx, stepType int, payload []byte,
 ) (ParsedMessage, bool) {
 	step, ok := newAntigravityStep(idx, stepType, payload)
 	if !ok {
 		return ParsedMessage{}, false
 	}
-	return decodeAntigravityParsedStep(step)
+	return decodeAntigravityParsedStep(ctx, step)
 }
 
 // decodeAntigravityParsedStep renders a step by its body:
@@ -1392,7 +1417,7 @@ func decodeAntigravityStep(
 //
 // It reports false for a step with nothing to show.
 func decodeAntigravityParsedStep(
-	step antigravityStep,
+	ctx context.Context, step antigravityStep,
 ) (ParsedMessage, bool) {
 	fields := step.fields
 	if input, ok := agProtoFind(fields, agStepUserInputField); ok {
@@ -1414,10 +1439,14 @@ func decodeAntigravityParsedStep(
 		return msg, true
 	}
 	if planner, ok := agProtoFind(fields, agStepPlannerResponseField); ok {
-		return decodeAntigravityPlannerResponse(step, planner)
+		return decodeAntigravityPlannerResponse(ctx, step, planner)
 	}
-	if callID := antigravityStepRanCall(fields).ToolUseID; callID != "" {
+	if ranCall := antigravityStepRanCall(ctx, fields); ranCall.ToolUseID != "" {
 		output := antigravityStepToolOutput(fields)
+		_, hasErrorField := agProtoFind(fields, agStepErrorField)
+		status := antigravityStepToolResultStatus(
+			step.status, hasErrorField, ranCall.Category, output,
+		)
 		raw, err := json.Marshal(output)
 		if err != nil {
 			return ParsedMessage{}, false
@@ -1426,9 +1455,11 @@ func decodeAntigravityParsedStep(
 			Role:      RoleUser,
 			Timestamp: step.timestamp,
 			ToolResults: []ParsedToolResult{{
-				ToolUseID:     callID,
+				ToolUseID:     ranCall.ToolUseID,
+				Source:        "tool_result",
 				ContentRaw:    string(raw),
 				ContentLength: len(output),
+				Status:        status,
 			}},
 		}, true
 	}
@@ -1457,7 +1488,7 @@ func decodeAntigravityParsedStep(
 // calls tools shows the call headers as its text, as the trajectory reader
 // does.
 func decodeAntigravityPlannerResponse(
-	step antigravityStep, planner agProtoField,
+	ctx context.Context, step antigravityStep, planner agProtoField,
 ) (ParsedMessage, bool) {
 	response := agProtoNestedString(planner, agPlannerResponseTextField)
 	if response == "" {
@@ -1477,11 +1508,13 @@ func decodeAntigravityPlannerResponse(
 		if id == "" {
 			id = fmt.Sprintf("ag-step-%d-%d", step.idx, len(calls))
 		}
+		inputJSON := agProtoNestedString(call, agChatToolCallArgumentsField)
 		calls = append(calls, ParsedToolCall{
 			ToolUseID: id,
 			ToolName:  name,
 			Category:  NormalizeToolCategory(name),
-			InputJSON: agProtoNestedString(call, agChatToolCallArgumentsField),
+			InputJSON: inputJSON,
+			SkillName: inferToolSkillName(ctx, name, inputJSON),
 		})
 	}
 	content := response
@@ -1507,6 +1540,66 @@ func decodeAntigravityPlannerResponse(
 		HasToolUse:    len(calls) > 0,
 		Timestamp:     step.timestamp,
 	}, true
+}
+
+// antigravityStepToolResultStatus maps an Antigravity step's CortexStepStatus,
+// error_details presence, and Bash exit-code header onto the normalized
+// ParsedToolResult status ("completed", "errored", "cancelled", or "").
+func antigravityStepToolResultStatus(
+	stepStatus int, hasErrorField bool, category, output string,
+) string {
+	switch stepStatus {
+	case agStepStatusError, agStepStatusInvalid:
+		return "errored"
+	case agStepStatusCanceled, agStepStatusInterrupted:
+		return "cancelled"
+	case agStepStatusDone, agStepStatusCleared:
+		if category == "Bash" && isAntigravityNonZeroExit(output) {
+			return "errored"
+		}
+		return "completed"
+	}
+	if hasErrorField {
+		return "errored"
+	}
+	if category == "Bash" && isAntigravityNonZeroExit(output) {
+		return "errored"
+	}
+	return ""
+}
+
+// isAntigravityNonZeroExit reports whether an Antigravity run_command output
+// carries a harness-authored header line "Command exited with code N." with
+// N > 0 before "\nCommand output:".
+func isAntigravityNonZeroExit(output string) bool {
+	header := strings.TrimSpace(output)
+	if idx := strings.Index(header, "\nCommand output:"); idx >= 0 {
+		header = header[:idx]
+	} else if len(header) > 1024 {
+		header = header[:1024]
+	}
+	for line := range strings.SplitSeq(header, "\n") {
+		line = strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(line, "Command exited with code ")
+		if !ok {
+			continue
+		}
+		codeStr, ok := strings.CutSuffix(rest, ".")
+		if !ok || len(codeStr) == 0 || codeStr == "0" {
+			continue
+		}
+		allDigits := true
+		for i := 0; i < len(codeStr); i++ {
+			if codeStr[i] < '0' || codeStr[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits && codeStr[0] != '0' {
+			return true
+		}
+	}
+	return false
 }
 
 // antigravityStepToolOutput returns what a tool returned: the generic step's

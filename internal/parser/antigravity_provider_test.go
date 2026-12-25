@@ -1399,6 +1399,50 @@ The user changed setting Model Selection from None to Gemini 3.8 Flash (Low). No
 	}
 }
 
+func TestAntigravityIDEUnwrapsUserRequestEnvelope(t *testing.T) {
+	const id = "88888888-aaaa-bbbb-cccc-dddddddddddd"
+	const prompt = "帮我分析下架构设计"
+	const envelope = "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-25T14:00:00+08:00.\n</ADDITIONAL_METADATA>"
+
+	t.Run("sqlite db user_input", func(t *testing.T) {
+		root := t.TempDir()
+		mustMkdir(t, filepath.Join(root, "conversations"))
+		dbPath := filepath.Join(root, "conversations", id+".db")
+		db, err := sql.Open("sqlite3", dbPath)
+		require.NoError(t, err)
+		createAntigravityStepTables(t, db)
+		mustExec(t, db, `INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?)`, agTestUserStep(1798178400, envelope))
+		require.NoError(t, db.Close())
+
+		sess, msgs, _, err := parseAntigravityTestSession(t, dbPath, "proj", "m")
+		require.NoError(t, err)
+		require.NotNil(t, sess)
+		assert.Equal(t, prompt, sess.FirstMessage)
+		require.Len(t, msgs, 1)
+		assert.Equal(t, prompt, msgs[0].Content)
+		assert.Equal(t, len(prompt), msgs[0].ContentLength)
+	})
+
+	t.Run("standalone brain transcript", func(t *testing.T) {
+		root := t.TempDir()
+		line, err := json.Marshal(map[string]any{
+			"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+			"created_at": "2026-12-25T06:00:00Z", "content": envelope,
+		})
+		require.NoError(t, err)
+		transcriptPath := antigravityBrainTranscriptPath(root, id)
+		mustMkdir(t, filepath.Dir(transcriptPath))
+		mustWrite(t, transcriptPath, append(line, '\n'))
+
+		sess, msgs, _, err := parseAntigravityTestSession(t, transcriptPath, "proj", "m")
+		require.NoError(t, err)
+		require.NotNil(t, sess)
+		assert.Equal(t, prompt, sess.FirstMessage)
+		require.Len(t, msgs, 1)
+		assert.Equal(t, prompt, msgs[0].Content)
+	})
+}
+
 func TestAntigravityCLIProducerLiteralEnvelopeHistory(t *testing.T) {
 	const id = "99999999-aaaa-bbbb-cccc-dddddddddddd"
 	const literal = "<USER_REQUEST>Prompt</USER_REQUEST><ADDITIONAL_METADATA>literal context</ADDITIONAL_METADATA>"
